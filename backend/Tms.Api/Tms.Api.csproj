@@ -1,0 +1,43 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <FrontendProjectDir>$(MSBuildProjectDirectory)\..\..\frontend\tms-admin</FrontendProjectDir>
+    <FrontendDistDir>$(FrontendProjectDir)\dist</FrontendDistDir>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="BCrypt.Net-Next" Version="4.0.3" />
+    <PackageReference Include="Microsoft.AspNetCore.Authentication.JwtBearer" Version="8.0.13" />
+    <PackageReference Include="Microsoft.EntityFrameworkCore.Design" Version="8.0.13">
+      <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+      <PrivateAssets>all</PrivateAssets>
+    </PackageReference>
+    <PackageReference Include="Microsoft.OpenApi" Version="2.4.1" />
+    <PackageReference Include="Swashbuckle.AspNetCore" Version="10.1.5" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Tms.Application\Tms.Application.csproj" />
+    <ProjectReference Include="..\Tms.Infrastructure\Tms.Infrastructure.csproj" />
+  </ItemGroup>
+
+  <Target Name="BuildFrontend" BeforeTargets="ComputeFilesToPublish">
+    <Exec Command="npm install" WorkingDirectory="$(FrontendProjectDir)" />
+    <Exec Command="npm run build" WorkingDirectory="$(FrontendProjectDir)" />
+  </Target>
+
+  <Target Name="IncludeFrontendInPublish" AfterTargets="BuildFrontend" BeforeTargets="ComputeFilesToPublish">
+    <ItemGroup>
+      <FrontendDistFiles Include="$(FrontendDistDir)\**\*" />
+      <ResolvedFileToPublish Include="@(FrontendDistFiles)">
+        <RelativePath>wwwroot\%(RecursiveDir)%(Filename)%(Extension)</RelativePath>
+        <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+        <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
+      </ResolvedFileToPublish>
+    </ItemGroup>
+  </Target>
+
+</Project>

@@ -1,0 +1,79 @@
+@TmsApiHost = https://localhost:7278
+@ProjectId = 3d6ab3f7-b504-493b-8cb4-f6c75116b475
+@ProjectApiKey = sample-project-api-key
+@AdminToken = replace-with-token-from-login
+
+### Login as admin
+POST {{TmsApiHost}}/api/auth/login
+Content-Type: application/json
+
+{
+	"username": "admin",
+	"password": "admin123"
+}
+
+### Upsert translation (admin JWT)
+POST {{TmsApiHost}}/api/translations
+Content-Type: application/json
+Authorization: Bearer {{AdminToken}}
+
+{
+	"projectId": "{{ProjectId}}",
+	"key": "home.header",
+	"languageCode": "en",
+	"value": "Welcome"
+}
+
+### Get client translations (project API key)
+GET {{TmsApiHost}}/api/translations?projectId={{ProjectId}}&lang=en
+x-api-key: {{ProjectApiKey}}
+
+### Get admin translation list (admin JWT)
+GET {{TmsApiHost}}/api/translations/all?page=1&pageSize=50
+Authorization: Bearer {{AdminToken}}
+
+### Auto-translate missing keys (admin JWT)
+POST {{TmsApiHost}}/api/translations/auto-translate
+Content-Type: application/json
+Authorization: Bearer {{AdminToken}}
+
+{
+	"projectId": "{{ProjectId}}",
+	"sourceLanguageCode": "en",
+	"targetLanguageCode": "fr"
+}
+
+### Create project (admin JWT)
+POST {{TmsApiHost}}/api/projects
+Content-Type: application/json
+Authorization: Bearer {{AdminToken}}
+
+{
+	"name": "Website Portal",
+	"defaultLanguageCode": "en",
+	"apiKeyLength": 40
+}
+
+### List projects (admin JWT)
+GET {{TmsApiHost}}/api/projects?page=1&pageSize=50
+Authorization: Bearer {{AdminToken}}
+
+### Set API key for project (admin JWT)
+POST {{TmsApiHost}}/api/projects/set-api-key
+Content-Type: application/json
+Authorization: Bearer {{AdminToken}}
+
+{
+	"projectId": "{{ProjectId}}",
+	"newApiKey": "sample-project-api-key"
+}
+
+### Rotate API key for project (admin JWT)
+POST {{TmsApiHost}}/api/projects/rotate-api-key
+Content-Type: application/json
+Authorization: Bearer {{AdminToken}}
+
+{
+	"projectId": "{{ProjectId}}",
+	"length": 40
+}

@@ -1,0 +1,19 @@
+# Subversion metadata
+.svn/
+
+# Build output
+bin/
+obj/
+publish/
+dist/
+node_modules/
+
+# Editor and per-user files
+.vs/
+*.user
+*.lscache
+
+# Runtime logs
+gemini-debug.log
+gemini-errors-*.log
+logs/

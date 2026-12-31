@@ -21,8 +21,9 @@ defaults:
   run:
     shell: pwsh
 
+# Not named VERSION: MSBuild reads that variable as the project version, and "v1.2.0" is not a valid one.
 env:
-  VERSION: ${{ inputs.version || github.ref_name }}
+  RELEASE_TAG: ${{ inputs.version || github.ref_name }}
 
 jobs:
   release:
@@ -35,8 +36,8 @@ jobs:
         env:
           MANUAL: ${{ github.event_name == 'workflow_dispatch' }}
         run: |
-          if ($env:VERSION -notmatch '^v\d+\.\d+\.\d+$') { throw "Use a version such as v1.2.0, not '$env:VERSION'." }
-          if ($env:MANUAL -eq 'true' -and (git ls-remote --tags origin "refs/tags/$env:VERSION")) { throw "$env:VERSION already exists. Choose the next version." }
+          if ($env:RELEASE_TAG -notmatch '^v\d+\.\d+\.\d+$') { throw "Use a version such as v1.2.0, not '$env:RELEASE_TAG'." }
+          if ($env:MANUAL -eq 'true' -and (git ls-remote --tags origin "refs/tags/$env:RELEASE_TAG")) { throw "$env:RELEASE_TAG already exists. Choose the next version." }
 
       - uses: actions/setup-dotnet@v6
         id: dotnet
@@ -73,7 +74,7 @@ jobs:
         run: dotnet test backend/Tms.Api.Tests
 
       - name: Build
-        run: dotnet publish backend/Tms.Api -c Release -o "$env:RUNNER_TEMP/site" "-p:Version=$($env:VERSION.TrimStart('v'))"
+        run: dotnet publish backend/Tms.Api -c Release -o "$env:RUNNER_TEMP/site" "-p:Version=$($env:RELEASE_TAG.TrimStart('v'))"
 
       # The server keeps its own settings, so they must not be in a zip that is unpacked over the site.
       - name: Package
@@ -86,7 +87,7 @@ jobs:
           }
           $settings = Get-ChildItem $site -Recurse -Include 'appsettings*.json', 'web.config'
           if ($settings) { throw "Settings are still in the package: $settings" }
-          Compress-Archive "$site/*" "$env:RUNNER_TEMP/TMS-$env:VERSION.zip"
+          Compress-Archive "$site/*" "$env:RUNNER_TEMP/TMS-$env:RELEASE_TAG.zip"
 
       - name: Publish the release
         env:
@@ -101,4 +102,4 @@ jobs:
 
           New tables and columns are added on the first start.
           '@ | Set-Content "$env:RUNNER_TEMP/notes.md"
-          gh release create $env:VERSION "$env:RUNNER_TEMP/TMS-$env:VERSION.zip" --title "TMS $env:VERSION" --notes-file "$env:RUNNER_TEMP/notes.md" --generate-notes --target $env:GITHUB_SHA
+          gh release create $env:RELEASE_TAG "$env:RUNNER_TEMP/TMS-$env:RELEASE_TAG.zip" --title "TMS $env:RELEASE_TAG" --notes-file "$env:RUNNER_TEMP/notes.md" --generate-notes --target $env:GITHUB_SHA

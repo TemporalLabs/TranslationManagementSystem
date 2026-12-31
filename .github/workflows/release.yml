@@ -39,8 +39,18 @@ jobs:
           if ($env:MANUAL -eq 'true' -and (git ls-remote --tags origin "refs/tags/$env:VERSION")) { throw "$env:VERSION already exists. Choose the next version." }
 
       - uses: actions/setup-dotnet@v6
+        id: dotnet
         with:
           dotnet-version: 8.0.x
+
+      # Without a global.json, dotnet uses the newest SDK on the runner instead of the one installed above.
+      - name: Use the installed .NET SDK
+        env:
+          SDK_VERSION: ${{ steps.dotnet.outputs.dotnet-version }}
+        run: |
+          @{ sdk = @{ version = $env:SDK_VERSION } } | ConvertTo-Json | Set-Content global.json
+          $used = dotnet --version
+          if ($used -ne $env:SDK_VERSION) { throw "Expected .NET SDK '$env:SDK_VERSION', but dotnet uses '$used'." }
 
       - uses: actions/setup-node@v7
         with:

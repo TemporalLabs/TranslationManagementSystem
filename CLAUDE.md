@@ -88,6 +88,8 @@ There are no EF migrations. `EnsureCreatedAsync` builds the schema only in a dat
 
 Production is IIS in-process, so the background workers live and die with the app pool. The app pool settings that keep them alive are applied per server by `backend/Tms.Api/scripts/configure-iis.ps1`; `web.config` cannot carry them. To diagnose translations that stopped overnight, check the heartbeat gaps in `GET /api/automation/status`. The heartbeats are stored in the database because in-memory scheduler state resets on every recycle.
 
+Releases are built by GitHub Actions. `release.yml` makes the package for an existing server, without `appsettings.json` and `web.config` so the server keeps its own. `release-new-server.yml` calls it with `new_server: true` to include both, with the secrets left blank because releases are public. Both packages of a version go into one release.
+
 ### Frontend
 
 `src/pages/TranslationsPage.jsx` holds nearly all state and API calls; the components are mostly modals that receive callbacks. HTTP goes through `src/api/client.js`, which attaches the JWT. Effects call the page's loader functions through `useEffectEvent`, because the loaders are recreated on every render. ASP.NET serves `index.html` for client-side routes (`Hosting/AdminSpaExtensions.cs`); unknown `/api` paths still return 404. Styling is plain CSS in `src/index.css`; Tailwind is installed but not configured.

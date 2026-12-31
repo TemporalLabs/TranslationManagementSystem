@@ -1,14 +1,24 @@
-# Tests the code, builds the server package and publishes it as a GitHub release.
-# Start it under Actions > Release > Run workflow, or by pushing a tag such as v1.2.0.
-name: Release
+# Tests the code, builds the package for a server that already runs the TMS, and publishes it as a GitHub release.
+# The package has no appsettings.json or web.config, so the server keeps its own.
+# Start it under Actions > Release (update) > Run workflow, or by pushing a tag such as v1.2.0.
+# release-new-server.yml runs the same steps for a package that includes both files.
+name: Release (update)
 
 on:
   workflow_dispatch:
     inputs:
       version:
-        description: New version, for example v1.2.0
+        description: Version, for example v1.2.0
         required: true
         type: string
+  workflow_call:
+    inputs:
+      version:
+        required: true
+        type: string
+      new_server:
+        required: true
+        type: boolean
   push:
     tags: ['v*']
 
@@ -24,6 +34,8 @@ defaults:
 # Not named VERSION: MSBuild reads that variable as the project version, and "v1.2.0" is not a valid one.
 env:
   RELEASE_TAG: ${{ inputs.version || github.ref_name }}
+  RELEASE_ZIP: TMS-${{ inputs.version || github.ref_name }}${{ inputs.new_server && '-new-server' || '' }}.zip
+  NEW_SERVER: ${{ inputs.new_server || false }}
 
 jobs:
   release:
@@ -32,12 +44,19 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # Both packages of a version belong to one release, so the second one is built from the code of the first.
       - name: Check the version
         env:
-          MANUAL: ${{ github.event_name == 'workflow_dispatch' }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           if ($env:RELEASE_TAG -notmatch '^v\d+\.\d+\.\d+$') { throw "Use a version such as v1.2.0, not '$env:RELEASE_TAG'." }
-          if ($env:MANUAL -eq 'true' -and (git ls-remote --tags origin "refs/tags/$env:RELEASE_TAG")) { throw "$env:RELEASE_TAG already exists. Choose the next version." }
+          $assets = gh release list --limit 1000 --json tagName --jq '.[].tagName' | Where-Object { $_ -eq $env:RELEASE_TAG } |
+            ForEach-Object { gh release view $_ --json assets --jq '.assets[].name' }
+          if ($assets -contains $env:RELEASE_ZIP) { throw "$env:RELEASE_ZIP already exists. Choose the next version." }
+          if (git ls-remote --tags origin "refs/tags/$env:RELEASE_TAG") {
+            git fetch --quiet --depth 1 origin "+refs/tags/${env:RELEASE_TAG}:refs/tags/$env:RELEASE_TAG"
+            git checkout --quiet $env:RELEASE_TAG
+          }
 
       - uses: actions/setup-dotnet@v6
         id: dotnet
@@ -76,30 +95,74 @@ jobs:
       - name: Build
         run: dotnet publish backend/Tms.Api -c Release -o "$env:RUNNER_TEMP/site" "-p:Version=$($env:RELEASE_TAG.TrimStart('v'))"
 
-      # The server keeps its own settings, so they must not be in a zip that is unpacked over the site.
+      # The release is public. Values that a server must set itself are left blank: with the public
+      # placeholders, anyone could sign an admin login.
       - name: Package
         run: |
           $site = "$env:RUNNER_TEMP/site"
-          Remove-Item "$site/appsettings*.json", "$site/web.config"
+          $settings = Get-Content "$site/appsettings.json" -Raw | ConvertFrom-Json
+          Remove-Item "$site/appsettings*.json"
           Remove-Item "$site/flatJson" -Recurse
-          foreach ($file in 'Tms.Api.dll', 'wwwroot/index.html', 'scripts/configure-iis.ps1') {
+          $required = 'Tms.Api.dll', 'wwwroot/index.html', 'scripts/configure-iis.ps1'
+          if ($env:NEW_SERVER -eq 'true') {
+            $settings.ConnectionStrings.PSObject.Properties.Remove('DefaultConnection')
+            $settings.PSObject.Properties.Remove('GoogleTranslate')
+            $settings.Jwt.SigningKey = ''
+            $settings.AdminAuth.PasswordHash = ''
+            $settings.Gemini.ApiKey = ''
+            if ($settings.ConnectionStrings.ProductionConnection -notlike '*Password=%DB_PASSWORD%*') { throw 'ProductionConnection holds a password.' }
+            $settings | ConvertTo-Json -Depth 10 | Set-Content "$site/appsettings.json" -Encoding utf8
+            $required += 'appsettings.json', 'web.config'
+          } else {
+            Remove-Item "$site/web.config"
+          }
+          foreach ($file in $required) {
             if (-not (Test-Path "$site/$file")) { throw "$file is missing from the build." }
           }
-          $settings = Get-ChildItem $site -Recurse -Include 'appsettings*.json', 'web.config'
-          if ($settings) { throw "Settings are still in the package: $settings" }
-          Compress-Archive "$site/*" "$env:RUNNER_TEMP/TMS-$env:RELEASE_TAG.zip"
+          $found = @(Get-ChildItem $site -Recurse -Include 'appsettings*.json', 'web.config')
+          $expected = if ($env:NEW_SERVER -eq 'true') { 2 } else { 0 }
+          if ($found.Count -ne $expected) { throw "Expected $expected settings files in the package, found: $found" }
+          Compress-Archive "$site/*" "$env:RUNNER_TEMP/$env:RELEASE_ZIP"
 
-      - name: Publish the release
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Write the install steps
         run: |
-          @'
-          ## Install
+          $update = @'
+          ## Update an existing server: `{zip}`
           1. Back up the database and copy the site folder.
           2. Stop the app pool.
           3. Unzip over the site folder. Do not empty it first: it holds `appsettings.json` and `web.config`, which are not in the zip.
           4. Start the app pool and open `/api/health`.
 
           New tables and columns are added on the first start.
-          '@ | Set-Content "$env:RUNNER_TEMP/notes.md"
-          gh release create $env:RELEASE_TAG "$env:RUNNER_TEMP/TMS-$env:RELEASE_TAG.zip" --title "TMS $env:RELEASE_TAG" --notes-file "$env:RUNNER_TEMP/notes.md" --generate-notes --target $env:GITHUB_SHA
+          '@
+          $newServer = @'
+          ## Set up a new server: `{zip}`
+          **Never unzip this over a running site.** It would replace the settings of that server.
+
+          1. Install the .NET 8 Hosting Bundle and MySQL, and create an empty database.
+          2. Unzip into a new folder and create an IIS site for it.
+          3. Fill in `appsettings.json`:
+             - `ProductionConnection`: the MySQL server, database and user. Leave `%DB_PASSWORD%` as it is.
+             - `SigningKey`: your own long random text, at least 32 characters.
+             - `PasswordHash`: the BCrypt hash of the admin password.
+             - `Gemini` > `ApiKey`: only needed to translate with Gemini.
+          4. Run `scripts/configure-iis.ps1` as administrator with `-AppPoolName`, `-SitePath` and `-DbPassword`.
+          5. Open `/api/health`.
+          '@
+          $notes = if ($env:NEW_SERVER -eq 'true') { $newServer } else { $update }
+          $notes.Replace('{zip}', $env:RELEASE_ZIP) | Set-Content "$env:RUNNER_TEMP/notes.md" -Encoding utf8
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $zip = "$env:RUNNER_TEMP/$env:RELEASE_ZIP"
+          $notes = "$env:RUNNER_TEMP/notes.md"
+          if ((gh release list --limit 1000 --json tagName --jq '.[].tagName') -contains $env:RELEASE_TAG) {
+            gh release upload $env:RELEASE_TAG $zip
+            if ($LASTEXITCODE) { throw 'The upload failed.' }
+            @(Get-Content $notes) + '' + @(gh release view $env:RELEASE_TAG --json body --jq .body) | Set-Content "$env:RUNNER_TEMP/all-notes.md" -Encoding utf8
+            gh release edit $env:RELEASE_TAG --notes-file "$env:RUNNER_TEMP/all-notes.md"
+          } else {
+            gh release create $env:RELEASE_TAG $zip --title "TMS $env:RELEASE_TAG" --notes-file $notes --generate-notes --target $env:GITHUB_SHA
+          }

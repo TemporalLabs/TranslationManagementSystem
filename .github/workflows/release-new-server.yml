@@ -1,0 +1,22 @@
+# Publishes the package for a new server: the same as Release (update), plus web.config and an
+# appsettings.json with blank secrets. Never unzip it over a running site.
+# Give a new version, or an existing one to add the package to that release.
+name: Release (new server)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version, for example v1.2.0
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    uses: ./.github/workflows/release.yml
+    with:
+      version: ${{ inputs.version }}
+      new_server: true

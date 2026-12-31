@@ -1,7 +1,6 @@
 using System.Net;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.Extensions.Caching.Memory;
 using Tms.Domain.Entities;
 using Tms.Infrastructure.Persistence;
 
@@ -107,7 +106,7 @@ public sealed class TranslationJobWorker(
         var dbContext = scope.ServiceProvider.GetRequiredService<TmsDbContext>();
         var usageService = scope.ServiceProvider.GetRequiredService<ITranslationUsageService>();
         var translateService = scope.ServiceProvider.GetRequiredService<IGoogleTranslateService>();
-        var cache = scope.ServiceProvider.GetRequiredService<IMemoryCache>();
+        var translationWriter = scope.ServiceProvider.GetRequiredService<TranslationWriter>();
 
         var job = await dbContext.TranslationJobs
             .OrderBy(x => x.CreatedAtUtc)
@@ -125,7 +124,7 @@ public sealed class TranslationJobWorker(
 
         try
         {
-            await ProcessJobAsync(dbContext, usageService, translateService, cache, job, cancellationToken);
+            await ProcessJobAsync(dbContext, usageService, translateService, translationWriter, job, cancellationToken);
         }
         catch (Exception ex)
         {
@@ -144,7 +143,7 @@ public sealed class TranslationJobWorker(
         TmsDbContext dbContext,
         ITranslationUsageService usageService,
         IGoogleTranslateService translateService,
-        IMemoryCache cache,
+        TranslationWriter translationWriter,
         TranslationJob job,
         CancellationToken cancellationToken)
     {
@@ -158,11 +157,13 @@ public sealed class TranslationJobWorker(
             throw new InvalidOperationException("Queued translation job has an empty payload.");
         }
 
-        var projectExists = await dbContext.Projects
+        var defaultLanguage = await dbContext.Projects
             .AsNoTracking()
-            .AnyAsync(x => x.Id == job.ProjectId, cancellationToken);
+            .Where(x => x.Id == job.ProjectId)
+            .Select(x => x.DefaultLanguageCode)
+            .SingleOrDefaultAsync(cancellationToken);
 
-        if (!projectExists)
+        if (defaultLanguage is null)
         {
             throw new InvalidOperationException("Project was not found for this translation job.");
         }
@@ -187,16 +188,30 @@ public sealed class TranslationJobWorker(
             : 2;
 
         var keys = texts.Keys.ToArray();
+        var baseLanguage = defaultLanguage.Trim().ToLowerInvariant();
+
+        // The payload can be old by the time the job runs, so the current source text wins.
+        var currentSources = await dbContext.Translations
+            .AsNoTracking()
+            .Where(x => x.ProjectId == job.ProjectId && x.LanguageCode == baseLanguage && keys.Contains(x.Key))
+            .Select(x => new { x.Key, x.Value })
+            .ToListAsync(cancellationToken);
+
+        foreach (var source in currentSources.Where(x => texts.ContainsKey(x.Key) && !string.IsNullOrWhiteSpace(x.Value)))
+        {
+            texts[source.Key] = TranslationState.Normalize(source.Value).Trim();
+        }
+
         var existingTranslations = await dbContext.Translations
+            .AsNoTracking()
             .Where(x => x.ProjectId == job.ProjectId && keys.Contains(x.Key) && targetLanguages.Contains(x.LanguageCode))
             .ToListAsync(cancellationToken);
 
         var existingMap = existingTranslations.ToDictionary(
             x => $"{x.Key}::{x.LanguageCode}",
-            x => x,
             StringComparer.Ordinal);
 
-        var failedChunks = DeserializeFailedChunks(job.FailedChunksJson);
+        var failedChunks = FailedChunk.DeserializeList(job.FailedChunksJson);
         var missingByLanguage = new Dictionary<string, Dictionary<string, string>>(StringComparer.Ordinal);
 
         foreach (var language in targetLanguages)
@@ -205,10 +220,8 @@ public sealed class TranslationJobWorker(
             foreach (var key in keys)
             {
                 var mapKey = $"{key}::{language}";
-                var hasValue = existingMap.TryGetValue(mapKey, out var existing)
-                    && !string.IsNullOrWhiteSpace(existing.Value);
-
-                if (!hasValue)
+                if (!existingMap.TryGetValue(mapKey, out var existing)
+                    || TranslationState.NeedsTranslation(existing.Value, existing.Origin, existing.SourceHash, texts[key]))
                 {
                     missingForLanguage[key] = texts[key];
                 }
@@ -228,6 +241,9 @@ public sealed class TranslationJobWorker(
         job.UpdatedAtUtc = DateTime.UtcNow;
         await dbContext.SaveChangesAsync(cancellationToken);
 
+        var hints = await TranslationHints.LoadAsync(dbContext, job.ProjectId, cancellationToken);
+        var knownTranslations = await TranslationReuse.FindKnownAsync(dbContext, job.ProjectId, baseLanguage, missingByLanguage, cancellationToken);
+
         // A stack rather than a flat list: when the provider signals that a chunk was too large to
         // answer in full, it is split in half and both halves are pushed back for another go.
         var pending = new Stack<WorkUnit>(Enumerable.Reverse(workUnits));
@@ -243,6 +259,26 @@ public sealed class TranslationJobWorker(
 
             var unit = pending.Pop();
 
+            var reused = unit.Texts
+                .Where(x => !WasRequestedAgain(x.Key, unit.Language))
+                .Select(x => knownTranslations.TryGetValue((unit.Language, x.Value), out var known)
+                    ? new TranslationWrite(x.Key, unit.Language, known, x.Value)
+                    : null)
+                .OfType<TranslationWrite>()
+                .ToList();
+            if (reused.Count > 0)
+            {
+                await SaveAsync(reused);
+                unit = unit with { Texts = unit.Texts.Where(x => reused.All(y => y.Key != x.Key)).ToDictionary(StringComparer.Ordinal) };
+                if (unit.Texts.Count == 0)
+                {
+                    job.ProcessedChunks += 1;
+                    job.UpdatedAtUtc = DateTime.UtcNow;
+                    await dbContext.SaveChangesAsync(cancellationToken);
+                    continue;
+                }
+            }
+
             TranslateLanguageBatchResult? serviceResult = null;
             Exception? lastError = null;
             var splitRequested = false;
@@ -254,8 +290,14 @@ public sealed class TranslationJobWorker(
                     serviceResult = await translateService.TranslateBatchForLanguageWithUsageAsync(
                         unit.Texts,
                         unit.Language,
+                        hints,
                         cancellationToken);
                     break;
+                }
+                catch (HttpRequestException ex) when (AccountProblem(ex.StatusCode) is { } problem)
+                {
+                    // Every other chunk would fail the same way.
+                    throw new InvalidOperationException(problem, ex);
                 }
                 catch (GeminiTruncatedResponseException ex) when (unit.Texts.Count > minChunkKeys && splitCount < maxChunkSplits)
                 {
@@ -310,7 +352,7 @@ public sealed class TranslationJobWorker(
             {
                 failedChunks.Add(new FailedChunk(unit.Language, unit.Texts.Count, Keys: unit.Texts.Keys.ToArray(), Error: lastError?.Message ?? "Unknown provider error."));
                 job.ProcessedChunks += 1;
-                job.FailedChunksJson = JsonSerializer.Serialize(failedChunks, JsonOptions);
+                job.FailedChunksJson = FailedChunk.SerializeList(failedChunks);
                 job.UpdatedAtUtc = DateTime.UtcNow;
                 await dbContext.SaveChangesAsync(cancellationToken);
 
@@ -329,6 +371,7 @@ public sealed class TranslationJobWorker(
             job.RequestCount += 1;
 
             var rejectedKeys = new List<string>();
+            var writes = new List<TranslationWrite>();
 
             foreach (var key in unit.Texts.Keys)
             {
@@ -345,7 +388,11 @@ public sealed class TranslationJobWorker(
                 // Last line of defence. A value that is obviously not a translation must never be
                 // written: the cell would then be non-empty, and every "missing translation" check
                 // keys off emptiness, so nothing would ever revisit it.
-                var rejection = TranslationSanity.RejectionReason(unit.Texts[key], translated, unit.Language);
+                var rejection = TranslationSanity.RejectionReason(
+                    unit.Texts[key],
+                    translated,
+                    unit.Language,
+                    hints.KeptTermsIn(unit.Texts[key], unit.Language));
                 if (rejection is not null)
                 {
                     rejectedKeys.Add(key);
@@ -358,35 +405,19 @@ public sealed class TranslationJobWorker(
                     continue;
                 }
 
-                var mapKey = $"{key}::{unit.Language}";
-                if (existingMap.TryGetValue(mapKey, out var existing))
+                // The model can translate a repeated sentence in two ways. The first one wins.
+                if (TranslationQuality.IsSentence(unit.Texts[key])
+                    && !knownTranslations.TryAdd((unit.Language, unit.Texts[key]), translated)
+                    && !WasRequestedAgain(key, unit.Language))
                 {
-                    if (string.Equals(existing.Value, translated, StringComparison.Ordinal))
-                    {
-                        job.Skipped += 1;
-                        continue;
-                    }
-
-                    existing.Value = translated;
-                    existing.UpdatedAtUtc = DateTime.UtcNow;
-                    job.Updated += 1;
+                    translated = knownTranslations[(unit.Language, unit.Texts[key])];
                 }
-                else
-                {
-                    var row = new Translation
-                    {
-                        ProjectId = job.ProjectId,
-                        Key = key,
-                        LanguageCode = unit.Language,
-                        Value = translated,
-                        UpdatedAtUtc = DateTime.UtcNow
-                    };
 
-                    dbContext.Translations.Add(row);
-                    existingMap[mapKey] = row;
-                    job.Inserted += 1;
-                }
+                writes.Add(new TranslationWrite(key, unit.Language, translated, unit.Texts[key]));
             }
+
+            // Leaves out cells that a person filled, or whose source text changed, during the call.
+            await SaveAsync(writes);
 
             if (rejectedKeys.Count > 0)
             {
@@ -400,12 +431,28 @@ public sealed class TranslationJobWorker(
             }
 
             job.ProcessedChunks += 1;
-            job.FailedChunksJson = JsonSerializer.Serialize(failedChunks, JsonOptions);
+            job.FailedChunksJson = FailedChunk.SerializeList(failedChunks);
             job.UpdatedAtUtc = DateTime.UtcNow;
             await dbContext.SaveChangesAsync(cancellationToken);
 
             await usageService.RecordUsageAsync(serviceResult.TotalTokensUsed, 1, cancellationToken);
             await Task.Delay(delayMsBetweenCalls, cancellationToken);
+        }
+
+        bool WasRequestedAgain(string key, string language) =>
+            existingMap.TryGetValue($"{key}::{language}", out var row) && row.SourceHash == TranslationState.RetranslationRequested;
+
+        async Task SaveAsync(IReadOnlyCollection<TranslationWrite> writes)
+        {
+            var saved = await translationWriter.SaveAsync(
+                job.ProjectId,
+                writes,
+                TranslationOrigin.Machine,
+                batchId: job.Id,
+                cancellationToken: cancellationToken);
+            job.Inserted += saved.Inserted;
+            job.Updated += saved.Updated;
+            job.Skipped += saved.Skipped;
         }
 
         if (canceledByUser)
@@ -442,13 +489,17 @@ public sealed class TranslationJobWorker(
         job.CompletedAtUtc = DateTime.UtcNow;
         job.UpdatedAtUtc = DateTime.UtcNow;
         await dbContext.SaveChangesAsync(cancellationToken);
-
-        foreach (var language in targetLanguages)
-        {
-            var cacheKey = $"translations:{job.ProjectId}:{language}";
-            cache.Remove(cacheKey);
-        }
     }
+
+    /// <summary>What an administrator must fix when the provider refuses the account, else null.</summary>
+    private static string? AccountProblem(HttpStatusCode? statusCode) => statusCode switch
+    {
+        HttpStatusCode.PaymentRequired =>
+            "The Gemini account has no credit left. Add funds in Google AI Studio, then run the translation again.",
+        HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden =>
+            "Gemini refused the API key. Check Gemini:ApiKey, then run the translation again.",
+        _ => null
+    };
 
     private static async Task<bool> IsCanceledAsync(
         TmsDbContext dbContext,
@@ -483,11 +534,6 @@ public sealed class TranslationJobWorker(
             .ToArray();
 
         return new JobPayload(normalizedTexts, normalizedTargets);
-    }
-
-    private static List<FailedChunk> DeserializeFailedChunks(string failedChunksJson)
-    {
-        return JsonSerializer.Deserialize<List<FailedChunk>>(failedChunksJson, JsonOptions) ?? [];
     }
 
     private static int GetRetryDelayMs(int attempt)
@@ -605,4 +651,18 @@ public sealed class TranslationJobWorker(
     private sealed record WorkUnit(string Language, Dictionary<string, string> Texts);
 }
 
-public sealed record FailedChunk(string Language, int KeyCount, IReadOnlyCollection<string> Keys, string Error);
+/// <summary>One entry of <see cref="TranslationJob.FailedChunksJson"/>.</summary>
+/// <remarks>
+/// Read and write that column only through these methods. The names are stored in camelCase, which
+/// the default serializer options silently read back as nulls.
+/// </remarks>
+public sealed record FailedChunk(string Language, int KeyCount, IReadOnlyCollection<string> Keys, string Error)
+{
+    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
+
+    public static string SerializeList(IReadOnlyCollection<FailedChunk> chunks) =>
+        JsonSerializer.Serialize(chunks, JsonOptions);
+
+    public static List<FailedChunk> DeserializeList(string json) =>
+        JsonSerializer.Deserialize<List<FailedChunk>>(json, JsonOptions) ?? [];
+}

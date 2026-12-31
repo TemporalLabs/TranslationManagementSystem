@@ -78,7 +78,7 @@ public static class TranslationSanity
         var value = translated.Trim();
 
         // Values with no letters at all are placeholders/numbers ("{count}", "123", "-") and are fine as-is.
-        if (!ContainsLetter.IsMatch(value))
+        if (!ContainsLetter.IsMatch(Placeholder.Replace(value, string.Empty)))
         {
             return false;
         }
@@ -86,11 +86,78 @@ public static class TranslationSanity
         return AsciiOnly.IsMatch(value);
     }
 
+    private static readonly Regex Placeholder = new(
+        @"\{\{[^{}]+\}\}|\{[^{}]+\}|%(?:\d+\$)?[sd](?![A-Za-z])|</?[A-Za-z][^<>]*>",
+        RegexOptions.Compiled);
+
+    private static readonly Regex IcuArgument = new(
+        @"\{\s*(\w+)\s*,\s*(plural|select|selectordinal)\s*,",
+        RegexOptions.Compiled);
+
+    /// <summary>
+    /// True when the translation lost, renamed, repeated or invented a placeholder or HTML tag.
+    /// Order is free, because languages reorder them.
+    /// </summary>
+    public static bool ChangesPlaceholders(string sourceText, string translated)
+    {
+        // The branches of an ICU message hold translatable text in braces, so only its arguments are compared.
+        var tokens = IcuArgument.IsMatch(sourceText) || IcuArgument.IsMatch(translated)
+            ? (Func<string, IEnumerable<string>>)(text => IcuArgument.Matches(text).Select(x => $"{x.Groups[1].Value},{x.Groups[2].Value}"))
+            : text => Placeholder.Matches(text).Select(x => NormalizePlaceholder(x.Value));
+
+        return !tokens(sourceText).Order(StringComparer.Ordinal)
+            .SequenceEqual(tokens(translated).Order(StringComparer.Ordinal), StringComparer.Ordinal);
+    }
+
+    private static string NormalizePlaceholder(string token)
+    {
+        if (token[0] != '<')
+        {
+            return string.Concat(token.Where(x => !char.IsWhiteSpace(x)));
+        }
+
+        // Attributes such as title="..." may be translated, so a tag is compared by name only.
+        var nameStart = token[1] == '/' ? 2 : 1;
+        var name = token[nameStart..].TakeWhile(char.IsLetterOrDigit);
+        return token[..nameStart] + string.Concat(name).ToLowerInvariant();
+    }
+
     /// <summary>
     /// Returns a reason string when the value must not be persisted, or null when it is acceptable.
     /// </summary>
-    public static string? RejectionReason(string sourceText, string translated, string targetLanguage)
+    /// <param name="keptTerms">Glossary terms that stay as they are, so they do not count as untranslated text.</param>
+    public static string? RejectionReason(
+        string sourceText,
+        string translated,
+        string targetLanguage,
+        IReadOnlyCollection<string>? keptTerms = null)
     {
+        if (ChangesPlaceholders(sourceText, translated))
+        {
+            return "placeholders or tags do not match the source text";
+        }
+
+        return UntranslatedReason(sourceText, translated, targetLanguage, keptTerms);
+    }
+
+    /// <summary>False when nothing is left to translate besides placeholders, tags, numbers and kept terms.</summary>
+    public static bool HasWords(string sourceText, IReadOnlyCollection<string>? keptTerms = null) =>
+        ContainsLetter.IsMatch((keptTerms ?? []).Aggregate(
+            Placeholder.Replace(sourceText, string.Empty),
+            (text, term) => text.Replace(term, string.Empty, StringComparison.OrdinalIgnoreCase)));
+
+    /// <summary>The part of <see cref="RejectionReason"/> that detects text left in the source language.</summary>
+    public static string? UntranslatedReason(
+        string sourceText,
+        string translated,
+        string targetLanguage,
+        IReadOnlyCollection<string>? keptTerms = null)
+    {
+        if (!HasWords(sourceText, keptTerms))
+        {
+            return null;
+        }
+
         if (LooksLikeSourceEcho(sourceText, translated, targetLanguage))
         {
             return "value identical to source text";

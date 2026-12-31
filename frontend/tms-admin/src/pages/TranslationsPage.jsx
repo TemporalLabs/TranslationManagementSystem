@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useEffectEvent, useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import api from '../api/client'
 import TranslationTable from '../components/TranslationTable'
@@ -7,6 +7,11 @@ import ImportLanguageModal from '../components/ImportLanguageModal'
 import CreateLanguageModal from '../components/CreateLanguageModal'
 import AutoFillMissingModal from '../components/AutoFillMissingModal'
 import ExportJsonModal from '../components/ExportJsonModal'
+import HistoryModal from '../components/HistoryModal'
+import NeedsAttentionModal from '../components/NeedsAttentionModal'
+import GlossaryModal from '../components/GlossaryModal'
+import ClaudeReviewModal from '../components/ClaudeReviewModal'
+import ClaudeTranslateModal from '../components/ClaudeTranslateModal'
 import TranslationQuotaModal from '../components/TranslationQuotaModal'
 import { clearToken } from '../utils/auth'
 
@@ -32,6 +37,11 @@ function TranslationsPage() {
   const [showCreateLanguageModal, setShowCreateLanguageModal] = useState(false)
   const [showExportModal, setShowExportModal] = useState(false)
   const [showAutoFillModal, setShowAutoFillModal] = useState(false)
+  const [showHistoryModal, setShowHistoryModal] = useState(false)
+  const [showClaudeTranslateModal, setShowClaudeTranslateModal] = useState(false)
+  const [showAttentionModal, setShowAttentionModal] = useState(false)
+  const [showGlossaryModal, setShowGlossaryModal] = useState(false)
+  const [showReviewModal, setShowReviewModal] = useState(false)
   const [showQuotaModal, setShowQuotaModal] = useState(false)
   const [automationSettings, setAutomationSettings] = useState(null)
   const [automationLoading, setAutomationLoading] = useState(false)
@@ -56,11 +66,15 @@ function TranslationsPage() {
   const [activeJob, setActiveJob] = useState(null)
   const [pollingJob, setPollingJob] = useState(false)
   const [cancelingJob, setCancelingJob] = useState(false)
+  const [retryingJob, setRetryingJob] = useState(false)
 
   const selectedProject = useMemo(
     () => projects.find((project) => project.projectId === selectedProjectId),
     [projects, selectedProjectId],
   )
+
+  const defaultLanguage = (selectedProject?.defaultLanguageCode || 'en').trim().toLowerCase()
+  const targetLanguageOptions = availableLanguages.filter((language) => language !== defaultLanguage)
 
   const tokenUsagePercent = usageStats
     ? Math.max(0, Math.min(100, usageStats.tpmUsagePercent ?? 0))
@@ -72,15 +86,38 @@ function TranslationsPage() {
     ? Math.max(0, Math.min(100, usageStats.rpmUsagePercent ?? 0))
     : 0
 
-  useEffect(() => {
+  // The loaders are recreated on every render, so effects reach them through effect events rather
+  // than listing them as dependencies, which would refetch on every render.
+  const onMount = useEffectEvent(() => {
     void loadProjects()
     void loadUsageStats()
     void loadAutomationStatus()
+  })
+
+  const onAutomationTick = useEffectEvent(() => {
+    void loadAutomationStatus()
+  })
+
+  const onProjectViewChange = useEffectEvent((projectId, pageNumber, keySearch) => {
+    void loadProjectLanguages(projectId)
+    void loadTranslations(projectId, pageNumber, keySearch)
+    void loadAutomationSettings(projectId)
+  })
+
+  const onJobFinished = useEffectEvent(async (projectId, pageNumber, keySearch, baseLanguageCode) => {
+    await loadProjectLanguages(projectId)
+    await loadTranslations(projectId, pageNumber, keySearch)
+    await loadCoverageStats(projectId, baseLanguageCode)
+    await loadUsageStats()
+  })
+
+  useEffect(() => {
+    onMount()
   }, [])
 
   useEffect(() => {
     const intervalId = window.setInterval(() => {
-      void loadAutomationStatus()
+      onAutomationTick()
     }, 30000)
 
     return () => {
@@ -100,9 +137,7 @@ function TranslationsPage() {
       return
     }
 
-    void loadProjectLanguages(selectedProjectId)
-    void loadTranslations(selectedProjectId, currentPage, searchTerm)
-    void loadAutomationSettings(selectedProjectId)
+    onProjectViewChange(selectedProjectId, currentPage, searchTerm)
   }, [selectedProjectId, currentPage, searchTerm])
 
   useEffect(() => {
@@ -151,10 +186,12 @@ function TranslationsPage() {
 
           setPollingJob(false)
 
-          await loadProjectLanguages(selectedProjectId)
-          await loadTranslations(selectedProjectId, currentPage, searchTerm)
-          await loadCoverageStats(selectedProjectId, selectedProject?.defaultLanguageCode)
-          await loadUsageStats()
+          await onJobFinished(
+            selectedProjectId,
+            currentPage,
+            searchTerm,
+            selectedProject?.defaultLanguageCode,
+          )
 
           const failedCount = Array.isArray(job.failedChunks) ? job.failedChunks.length : 0
           const writtenCells = Number(job.inserted ?? 0) + Number(job.updated ?? 0)
@@ -164,7 +201,7 @@ function TranslationsPage() {
             setError(
               failedCount > 0
                 ? `Auto-fill failed. ${failedCount} chunk(s) failed. Please retry in a few minutes.`
-                : 'Auto-fill failed. Please retry in a few minutes.',
+                : job.error || 'Auto-fill failed. Please retry in a few minutes.',
             )
             return
           }
@@ -231,8 +268,11 @@ function TranslationsPage() {
     }
   }
 
-  async function loadTranslations(projectId, pageNumber, keySearch = '') {
-    setLoading(true)
+  // quiet keeps the table on screen, so a cell save does not lose the scroll position.
+  async function loadTranslations(projectId, pageNumber, keySearch = '', { quiet = false } = {}) {
+    if (!quiet) {
+      setLoading(true)
+    }
     setError('')
 
     try {
@@ -256,15 +296,17 @@ function TranslationsPage() {
         languageSet.add(item.languageCode)
 
         if (!grouped.has(item.key)) {
-          grouped.set(item.key, {})
+          grouped.set(item.key, { values: {}, outdated: {} })
         }
 
-        grouped.get(item.key)[item.languageCode] = item.value ?? ''
+        const row = grouped.get(item.key)
+        row.values[item.languageCode] = item.value ?? ''
+        row.outdated[item.languageCode] = Boolean(item.isOutdated)
       }
 
       const sortedLanguages = Array.from(languageSet).sort((a, b) => a.localeCompare(b))
       const sortedRows = Array.from(grouped.entries())
-        .map(([key, values]) => ({ key, values }))
+        .map(([key, row]) => ({ key, note: response.data?.notes?.[key] ?? '', ...row }))
         .sort((a, b) => a.key.localeCompare(b.key))
 
       setLanguages(sortedLanguages)
@@ -399,6 +441,7 @@ function TranslationsPage() {
       setToast(`Saved ${key} (${languageCode})`)
       clearToastSoon()
 
+      await loadTranslations(selectedProjectId, currentPage, searchTerm, { quiet: true })
       await loadCoverageStats(selectedProjectId, selectedProject?.defaultLanguageCode)
     } catch (requestError) {
       handleRequestError(requestError, `Failed to save ${key} (${languageCode}).`)
@@ -590,29 +633,10 @@ function TranslationsPage() {
       const totalMissingKeys = Number(sourceResponse.data?.totalKeys ?? Object.keys(texts).length)
 
       if (totalMissingKeys === 0) {
-        throw new Error('No rows with missing translations were found for the selected languages.')
+        throw new Error('Nothing to translate: no missing or outdated machine translations in the selected languages.')
       }
 
-      const batchResponse = await api.post('/translations/auto-translate/batch', {
-        projectId: selectedProjectId,
-        texts,
-        targetLanguages: normalizedTargets,
-      })
-
-      const batchResult = batchResponse.data ?? {}
-      const jobId = batchResult.jobId
-
-      if (!jobId) {
-        throw new Error('Auto-fill job could not be queued. Please try again.')
-      }
-
-      setActiveJob({
-        jobId,
-        status: String(batchResult.status || 'Queued'),
-        totalChunks: Number(batchResult.totalChunks ?? 0),
-        processedChunks: Number(batchResult.processedChunks ?? 0),
-        totalKeys: Number(batchResult.totalKeys ?? totalMissingKeys),
-      })
+      const jobId = await queueTranslationJob(texts, normalizedTargets)
 
       setToast(`Auto-fill queued for ${totalMissingKeys} keys. Job ${jobId.slice(0, 8)} is processing in background.`)
       clearToastSoon()
@@ -730,6 +754,105 @@ function TranslationsPage() {
     }
   }
 
+  async function retryFailedTranslations() {
+    setRetryingJob(true)
+    setError('')
+
+    try {
+      const response = await api.post(
+        `/translations/auto-translate/jobs/${activeJob.jobId}/retry-failed`,
+      )
+      const job = response.data ?? {}
+
+      // The API answers 200 without a new job when nothing is left to retry.
+      if (response.status === 202) {
+        setActiveJob({ jobId: job.jobId, status: 'Queued', totalChunks: 0, processedChunks: 0 })
+      }
+
+      setToast(job.message || 'Retry queued.')
+      clearToastSoon()
+    } catch (requestError) {
+      handleRequestError(requestError, 'Failed to retry the failed translations.')
+    } finally {
+      setRetryingJob(false)
+    }
+  }
+
+  async function queueTranslationJob(texts, targetLanguages) {
+    const response = await api.post('/translations/auto-translate/batch', {
+      projectId: selectedProjectId,
+      texts,
+      targetLanguages,
+    })
+    const job = response.data ?? {}
+
+    if (!job.jobId) {
+      throw new Error('The translation job could not be queued. Please try again.')
+    }
+
+    setActiveJob({
+      jobId: job.jobId,
+      status: String(job.status || 'Queued'),
+      totalChunks: Number(job.totalChunks ?? 0),
+      processedChunks: Number(job.processedChunks ?? 0),
+      totalKeys: Number(job.totalKeys ?? Object.keys(texts).length),
+    })
+
+    return job.jobId
+  }
+
+  async function reloadView() {
+    await loadTranslations(selectedProjectId, currentPage, searchTerm, { quiet: true })
+    await loadCoverageStats(selectedProjectId, selectedProject?.defaultLanguageCode)
+  }
+
+  async function editNote(row) {
+    const note = window.prompt(
+      `Where is "${row.key}" used? Gemini and Claude read this note. Leave it empty to remove it.`,
+      row.note,
+    )
+    if (note === null) {
+      return
+    }
+
+    try {
+      await api.put(`/projects/${selectedProjectId}/notes`, { key: row.key, note })
+      await loadTranslations(selectedProjectId, currentPage, searchTerm, { quiet: true })
+    } catch (requestError) {
+      handleRequestError(requestError, `Failed to save the note for ${row.key}.`)
+    }
+  }
+
+  async function retranslateOutdated() {
+    const count = coverageStats?.outdatedUnknownOrigin ?? 0
+    if (!window.confirm(`Replace ${count} outdated translation(s) with new machine translations? You can undo this under Recent changes.`)) {
+      return
+    }
+
+    try {
+      await api.post('/translations/outdated/allow-retranslation', null, {
+        params: { projectId: selectedProjectId },
+      })
+      await loadCoverageStats(selectedProjectId, selectedProject?.defaultLanguageCode)
+      await autoFillMissingTranslations(availableLanguages)
+    } catch (requestError) {
+      handleRequestError(requestError, 'Failed to re-translate outdated texts.')
+    }
+  }
+
+  async function handleUndone({ restored = 0, skipped = 0 }) {
+    setToast(
+      skipped > 0
+        ? `Restored ${restored} cell(s). Kept ${skipped} that changed again later.`
+        : `Restored ${restored} cell(s).`,
+    )
+    clearToastSoon()
+
+    await loadProjectLanguages(selectedProjectId)
+    await loadTranslations(selectedProjectId, currentPage, searchTerm)
+    await loadCoverageStats(selectedProjectId, selectedProject?.defaultLanguageCode)
+  }
+
   async function saveAutomationSettings() {
     if (!selectedProjectId) {
       return
@@ -798,7 +921,7 @@ function TranslationsPage() {
       responseStatus === 503 ||
       providerDetail.includes('currently experiencing high demand') ||
       providerDetail.includes('"status": "unavailable"') ||
-      providerDetail.includes('status\":\"unavailable\"')
+      providerDetail.includes('status":"unavailable"')
 
     if (isProviderHighDemand) {
       setError('')
@@ -936,6 +1059,46 @@ function TranslationsPage() {
             disabled={!selectedProjectId || autoFilling || usageStats?.isLimitReached}
           >
             Auto-fill missing
+          </button>
+
+          <button
+            className="secondary"
+            onClick={() => setShowAttentionModal(true)}
+            disabled={!selectedProjectId}
+          >
+            Needs attention
+          </button>
+
+          <button
+            className="secondary"
+            onClick={() => setShowGlossaryModal(true)}
+            disabled={!selectedProjectId}
+          >
+            Glossary
+          </button>
+
+          <button
+            className="secondary"
+            onClick={() => setShowClaudeTranslateModal(true)}
+            disabled={!selectedProjectId}
+          >
+            Translate with Claude
+          </button>
+
+          <button
+            className="secondary"
+            onClick={() => setShowReviewModal(true)}
+            disabled={!selectedProjectId}
+          >
+            Claude review
+          </button>
+
+          <button
+            className="secondary"
+            onClick={() => setShowHistoryModal(true)}
+            disabled={!selectedProjectId}
+          >
+            Recent changes
           </button>
 
           <button onClick={() => setShowAddModal(true)} disabled={!selectedProjectId}>
@@ -1101,6 +1264,14 @@ function TranslationsPage() {
           Last auto-translate job {String(activeJob.jobId).slice(0, 8)} was canceled.
         </p>
       )}
+      {!pollingJob && activeJob?.failedChunks?.length > 0 && (
+        <p className="status">
+          {activeJob.failedChunks.length} batch(es) failed in the last job.{' '}
+          <button className="secondary" onClick={retryFailedTranslations} disabled={retryingJob}>
+            {retryingJob ? 'Retrying...' : 'Retry failed'}
+          </button>
+        </p>
+      )}
       {error && <p className="error">{error}</p>}
       {toast && <p className="toast">{toast}</p>}
 
@@ -1116,6 +1287,15 @@ function TranslationsPage() {
                   Base language: <strong>{coverageStats.baseLanguageCode}</strong> with{' '}
                   <strong>{coverageStats.totalBaseKeys}</strong> keys
                 </p>
+                {coverageStats.outdatedUnknownOrigin > 0 && (
+                  <p>
+                    <strong>{coverageStats.outdatedUnknownOrigin}</strong> outdated translation(s) are kept because
+                    their author is unknown.{' '}
+                    <button className="secondary" onClick={retranslateOutdated} disabled={autoFilling || pollingJob}>
+                      Re-translate them
+                    </button>
+                  </p>
+                )}
                 <div className="free-tier-panel">
                   <div className="free-tier-head">
                     <h4>Free tier usage</h4>
@@ -1196,6 +1376,11 @@ function TranslationsPage() {
                   <p>
                     Missing: <strong>{item.missingKeys}</strong>
                   </p>
+                  {item.outdatedKeys > 0 && (
+                    <p>
+                      Outdated: <strong>{item.outdatedKeys}</strong>
+                    </p>
+                  )}
                 </article>
               ))}
             </div>
@@ -1209,6 +1394,7 @@ function TranslationsPage() {
           languages={languages}
           onSaveCell={upsertTranslation}
           onDeleteKey={deleteKey}
+          onEditNote={editNote}
           emptyStateMessage={
             showOnlyMissingRows
               ? 'No rows with missing translations match the current filters.'
@@ -1306,7 +1492,7 @@ function TranslationsPage() {
             responseStatus === 503 ||
             normalizedMessage.includes('currently experiencing high demand') ||
             normalizedMessage.includes('"status": "unavailable"') ||
-            normalizedMessage.includes('status\":\"unavailable\"')
+            normalizedMessage.includes('status":"unavailable"')
 
           setQuotaModalMessage(
             isProviderHighDemand
@@ -1317,6 +1503,69 @@ function TranslationsPage() {
           setShowQuotaModal(true)
         }}
       />
+
+      {showAttentionModal && (
+        <NeedsAttentionModal
+          projectId={selectedProjectId}
+          languages={targetLanguageOptions}
+          onClose={() => {
+            setShowAttentionModal(false)
+            void reloadView()
+          }}
+          onSave={upsertTranslation}
+          onRetranslate={(items) =>
+            queueTranslationJob(
+              Object.fromEntries(items.map((item) => [item.key, item.source])),
+              Array.from(new Set(items.map((item) => item.languageCode))),
+            )
+          }
+        />
+      )}
+
+      {showGlossaryModal && (
+        <GlossaryModal
+          projectId={selectedProjectId}
+          languages={targetLanguageOptions}
+          onClose={() => setShowGlossaryModal(false)}
+        />
+      )}
+
+      {showClaudeTranslateModal && (
+        <ClaudeTranslateModal
+          projectId={selectedProjectId}
+          languages={targetLanguageOptions}
+          onClose={() => setShowClaudeTranslateModal(false)}
+          onChanged={async (toastMessage) => {
+            if (toastMessage) {
+              setToast(toastMessage)
+              clearToastSoon()
+            }
+            await reloadView()
+          }}
+        />
+      )}
+
+      {showReviewModal && (
+        <ClaudeReviewModal
+          projectId={selectedProjectId}
+          languages={targetLanguageOptions}
+          onClose={() => setShowReviewModal(false)}
+          onApplied={async (outcome) => {
+            const replaced = outcome.items.filter((item) => item.action === 'replace').length
+            setToast(`Claude review applied: ${outcome.approved} approved, ${replaced} replaced.`)
+            clearToastSoon()
+            await reloadView()
+          }}
+        />
+      )}
+
+      {showHistoryModal && (
+        <HistoryModal
+          projectId={selectedProjectId}
+          onClose={() => setShowHistoryModal(false)}
+          onUndone={handleUndone}
+        />
+      )}
 
       <TranslationQuotaModal
         isOpen={showQuotaModal}

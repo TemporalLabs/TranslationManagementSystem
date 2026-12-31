@@ -82,6 +82,11 @@ Clear-ItemProperty "IIS:\AppPools\$AppPoolName" -Name recycling.periodicRestart.
 Write-Host "[4/8] processModel.maxProcesses = 1 (no web garden)"
 Set-ItemProperty "IIS:\AppPools\$AppPoolName" -Name processModel.maxProcesses -Value 1
 
+#    Recycling must not overlap either: by default IIS starts the new process before the old one has
+#    stopped, and the new worker would re-queue the job the old one is still running.
+Write-Host "      recycling.disallowOverlappingRotation = true (no two processes during a recycle)"
+Set-ItemProperty "IIS:\AppPools\$AppPoolName" -Name recycling.disallowOverlappingRotation -Value $true
+
 # 5. Preload, so AlwaysRunning actually initialises the managed app rather than just the pool.
 Write-Host "[5/8] preloadEnabled = true"
 if (Test-Path "IIS:\Sites\$SitePath") {
@@ -120,13 +125,14 @@ Get-ItemProperty "IIS:\AppPools\$AppPoolName" |
         startMode,
         @{ n = "idleTimeout";     e = { $_.processModel.idleTimeout } },
         @{ n = "periodicRestart"; e = { $_.recycling.periodicRestart.time } },
-        @{ n = "maxProcesses";    e = { $_.processModel.maxProcesses } } |
+        @{ n = "maxProcesses";    e = { $_.processModel.maxProcesses } },
+        @{ n = "noOverlap";       e = { $_.recycling.disallowOverlappingRotation } } |
     Format-List
 
 if (Test-Path "IIS:\Sites\$SitePath") {
     Get-ItemProperty "IIS:\Sites\$SitePath" -Name preloadEnabled | Format-List
 }
 
-Write-Host "Expected: startMode=AlwaysRunning, idleTimeout=00:00:00, periodicRestart=00:00:00, maxProcesses=1, preloadEnabled=True" -ForegroundColor Green
+Write-Host "Expected: startMode=AlwaysRunning, idleTimeout=00:00:00, periodicRestart=00:00:00, maxProcesses=1, noOverlap=True, preloadEnabled=True" -ForegroundColor Green
 Write-Host "`nVerify the app is up:  Invoke-WebRequest https://localhost/api/health -UseBasicParsing" -ForegroundColor Cyan
 Write-Host "Then confirm the scheduler ticks overnight via GET /api/automation/status (heartbeat gaps)." -ForegroundColor Cyan

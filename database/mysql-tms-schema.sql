@@ -52,12 +52,64 @@ CREATE TABLE IF NOT EXISTS Translations (
     LanguageCode VARCHAR(10) NOT NULL,
     Value VARCHAR(4000) NOT NULL,
     UpdatedAtUtc DATETIME(6) NOT NULL,
+    Origin VARCHAR(20) NOT NULL DEFAULT 'Unknown',
+    SourceHash VARCHAR(64) NULL,
+    IssueCode VARCHAR(30) NULL,
+    IssueNote VARCHAR(500) NULL,
+    Suggestion TEXT NULL,
+    CheckedAtUtc DATETIME(6) NULL,
     PRIMARY KEY (Id),
     CONSTRAINT FK_Translations_Projects_ProjectId
         FOREIGN KEY (ProjectId) REFERENCES Projects(Id)
         ON DELETE CASCADE,
     UNIQUE KEY UX_Translations_ProjectId_Key_LanguageCode (ProjectId, `Key`, LanguageCode),
     KEY IX_Translations_ProjectId_LanguageCode (ProjectId, LanguageCode)
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS TranslationHistory (
+    Id BIGINT NOT NULL AUTO_INCREMENT,
+    ProjectId CHAR(36) NOT NULL,
+    BatchId CHAR(36) NOT NULL,
+    `Key` VARCHAR(300) NOT NULL,
+    LanguageCode VARCHAR(10) NOT NULL,
+    OldValue VARCHAR(4000) NULL,
+    OldOrigin VARCHAR(20) NOT NULL,
+    OldSourceHash VARCHAR(64) NULL,
+    NewValue VARCHAR(4000) NULL,
+    Origin VARCHAR(20) NOT NULL,
+    IsUndo TINYINT(1) NOT NULL,
+    CreatedAtUtc DATETIME(6) NOT NULL,
+    PRIMARY KEY (Id),
+    CONSTRAINT FK_TranslationHistory_Projects_ProjectId
+        FOREIGN KEY (ProjectId) REFERENCES Projects(Id)
+        ON DELETE CASCADE,
+    KEY IX_TranslationHistory_ProjectId_BatchId (ProjectId, BatchId),
+    KEY IX_TranslationHistory_ProjectId_Key_LanguageCode (ProjectId, `Key`, LanguageCode)
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS GlossaryTerms (
+    Id BIGINT NOT NULL AUTO_INCREMENT,
+    ProjectId CHAR(36) NOT NULL,
+    Term VARCHAR(200) NOT NULL,
+    LanguageCode VARCHAR(10) NOT NULL,
+    Translation VARCHAR(200) NOT NULL,
+    PRIMARY KEY (Id),
+    CONSTRAINT FK_GlossaryTerms_Projects_ProjectId
+        FOREIGN KEY (ProjectId) REFERENCES Projects(Id)
+        ON DELETE CASCADE,
+    UNIQUE KEY UX_GlossaryTerms_ProjectId_Term_LanguageCode (ProjectId, Term, LanguageCode)
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS KeyNotes (
+    Id BIGINT NOT NULL AUTO_INCREMENT,
+    ProjectId CHAR(36) NOT NULL,
+    `Key` VARCHAR(300) NOT NULL,
+    Note VARCHAR(500) NOT NULL,
+    PRIMARY KEY (Id),
+    CONSTRAINT FK_KeyNotes_Projects_ProjectId
+        FOREIGN KEY (ProjectId) REFERENCES Projects(Id)
+        ON DELETE CASCADE,
+    UNIQUE KEY UX_KeyNotes_ProjectId_Key (ProjectId, `Key`)
 ) ENGINE=InnoDB;
 
 CREATE TABLE IF NOT EXISTS TranslationJobs (

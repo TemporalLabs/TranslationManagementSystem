@@ -1,14 +1,6 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useMemo, useState } from 'react'
 
-function AutoFillMissingModal({
-  isOpen,
-  languages,
-  defaultLanguageCode,
-  onClose,
-  onAutoFill,
-  onQuotaExceeded,
-  isSubmitting,
-}) {
+function AutoFillMissingModal({ isOpen, languages, defaultLanguageCode, ...formProps }) {
   const normalizedDefault = (defaultLanguageCode || 'en').trim().toLowerCase()
 
   const targetOptions = useMemo(
@@ -19,21 +11,31 @@ function AutoFillMissingModal({
     [languages, normalizedDefault],
   )
 
-  const [selected, setSelected] = useState([])
-  const [error, setError] = useState('')
-
-  useEffect(() => {
-    if (!isOpen) {
-      return
-    }
-
-    setSelected(targetOptions)
-    setError('')
-  }, [isOpen, targetOptions])
-
   if (!isOpen) {
     return null
   }
+
+  // Mounted only while open and keyed by its options, so the form starts fresh each time.
+  return (
+    <AutoFillMissingForm
+      key={targetOptions.join('|')}
+      targetOptions={targetOptions}
+      normalizedDefault={normalizedDefault}
+      {...formProps}
+    />
+  )
+}
+
+function AutoFillMissingForm({
+  targetOptions,
+  normalizedDefault,
+  onClose,
+  onAutoFill,
+  onQuotaExceeded,
+  isSubmitting,
+}) {
+  const [selected, setSelected] = useState(targetOptions)
+  const [error, setError] = useState('')
 
   function toggleLanguage(language) {
     setSelected((current) =>
@@ -87,7 +89,7 @@ function AutoFillMissingModal({
       <form className="modal" onSubmit={handleSubmit}>
         <h3>Auto-fill Missing Translations</h3>
         <p className="status">
-          Uses base language <strong>{normalizedDefault}</strong> text to fill missing values across all keys in the selected project.
+          Uses base language <strong>{normalizedDefault}</strong> text to fill missing values and redo outdated machine translations. Text that a person edited is kept.
         </p>
 
         {targetOptions.length === 0 ? (

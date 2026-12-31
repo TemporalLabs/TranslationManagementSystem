@@ -1,6 +1,6 @@
 import TranslationRow from './TranslationRow'
 
-function TranslationTable({ rows, languages, onSaveCell, onDeleteKey, emptyStateMessage = 'No translation keys found for this project.' }) {
+function TranslationTable({ rows, languages, onSaveCell, onDeleteKey, onEditNote, emptyStateMessage = 'No translation keys found for this project.' }) {
   if (rows.length === 0) {
     return <p className="empty-state">{emptyStateMessage}</p>
   }
@@ -24,6 +24,7 @@ function TranslationTable({ rows, languages, onSaveCell, onDeleteKey, emptyState
               languages={languages}
               onSaveCell={onSaveCell}
               onDeleteKey={onDeleteKey}
+              onEditNote={onEditNote}
             />
           ))}
         </tbody>

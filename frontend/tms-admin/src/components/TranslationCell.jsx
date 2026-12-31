@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 
-function TranslationCell({ language, value, onSave }) {
+function TranslationCell({ language, value, isOutdated, onSave }) {
   const [draft, setDraft] = useState(value ?? '')
   const [isSaving, setIsSaving] = useState(false)
 
@@ -27,12 +27,12 @@ function TranslationCell({ language, value, onSave }) {
   }
 
   return (
-    <td className={`cell ${isMissing ? 'missing' : ''}`}>
+    <td className={`cell ${isMissing ? 'missing' : ''} ${isOutdated ? 'outdated' : ''}`}>
       <input
         value={draft}
         onChange={(event) => setDraft(event.target.value)}
         onBlur={saveIfChanged}
-        title={String(draft ?? '')}
+        title={isOutdated ? `Outdated: the source text changed.\n${draft}` : String(draft ?? '')}
         onKeyDown={(event) => {
           if (event.key === 'Enter') {
             event.currentTarget.blur()

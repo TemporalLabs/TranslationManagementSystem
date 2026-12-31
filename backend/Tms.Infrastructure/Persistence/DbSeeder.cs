@@ -7,6 +7,9 @@ public static class DbSeeder
 {
     public static async Task SeedAsync(TmsDbContext dbContext)
     {
+        await EnsureTranslationColumnsAsync(dbContext);
+        await EnsureTranslationHistoryTableAsync(dbContext);
+        await EnsureTranslationHintTablesAsync(dbContext);
         await EnsureProjectLanguagesTableAsync(dbContext);
         await EnsureProjectAutomationSettingsTableAsync(dbContext);
         await EnsureTranslationUsageTableAsync(dbContext);
@@ -49,6 +52,102 @@ public static class DbSeeder
         );
 
         await dbContext.SaveChangesAsync();
+    }
+
+    private static async Task EnsureTranslationColumnsAsync(TmsDbContext dbContext)
+    {
+        await EnsureColumnAsync(dbContext, "Translations", "Origin", "VARCHAR(20) NOT NULL DEFAULT 'Unknown'");
+        await EnsureColumnAsync(dbContext, "Translations", "SourceHash", "VARCHAR(64) NULL");
+        await EnsureColumnAsync(dbContext, "Translations", "IssueCode", "VARCHAR(30) NULL");
+        await EnsureColumnAsync(dbContext, "Translations", "IssueNote", "VARCHAR(500) NULL");
+        await EnsureColumnAsync(dbContext, "Translations", "Suggestion", "TEXT NULL");
+        await EnsureColumnAsync(dbContext, "Translations", "CheckedAtUtc", "DATETIME(6) NULL");
+    }
+
+    /// <summary>
+    /// Adds a column to a table that already exists. New columns must be nullable or have a default,
+    /// so that the previous release still works on the upgraded database.
+    /// </summary>
+    private static async Task EnsureColumnAsync(TmsDbContext dbContext, string table, string column, string definition)
+    {
+        // LOWER: MySQL on Windows stores table names in lowercase.
+        var existing = await dbContext.Database
+            .SqlQuery<long>($"""
+                SELECT COUNT(*) AS `Value` FROM information_schema.COLUMNS
+                WHERE TABLE_SCHEMA = DATABASE() AND LOWER(TABLE_NAME) = LOWER({table}) AND LOWER(COLUMN_NAME) = LOWER({column})
+                """)
+            .ToListAsync();
+
+        if (existing[0] == 0)
+        {
+#pragma warning disable EF1002 // Identifiers cannot be parameters. All callers pass constants.
+            await dbContext.Database.ExecuteSqlRawAsync($"ALTER TABLE `{table}` ADD COLUMN `{column}` {definition}");
+#pragma warning restore EF1002
+        }
+    }
+
+    private static async Task EnsureTranslationHintTablesAsync(TmsDbContext dbContext)
+    {
+        const string glossarySql = """
+            CREATE TABLE IF NOT EXISTS `GlossaryTerms` (
+                `Id` BIGINT NOT NULL AUTO_INCREMENT,
+                `ProjectId` CHAR(36) NOT NULL,
+                `Term` VARCHAR(200) NOT NULL,
+                `LanguageCode` VARCHAR(10) NOT NULL,
+                `Translation` VARCHAR(200) NOT NULL,
+                PRIMARY KEY (`Id`),
+                CONSTRAINT `FK_GlossaryTerms_Projects_ProjectId`
+                    FOREIGN KEY (`ProjectId`) REFERENCES `Projects`(`Id`)
+                    ON DELETE CASCADE,
+                UNIQUE KEY `UX_GlossaryTerms_ProjectId_Term_LanguageCode` (`ProjectId`, `Term`, `LanguageCode`)
+            ) ENGINE=InnoDB;
+            """;
+
+        await dbContext.Database.ExecuteSqlRawAsync(glossarySql);
+
+        const string notesSql = """
+            CREATE TABLE IF NOT EXISTS `KeyNotes` (
+                `Id` BIGINT NOT NULL AUTO_INCREMENT,
+                `ProjectId` CHAR(36) NOT NULL,
+                `Key` VARCHAR(300) NOT NULL,
+                `Note` VARCHAR(500) NOT NULL,
+                PRIMARY KEY (`Id`),
+                CONSTRAINT `FK_KeyNotes_Projects_ProjectId`
+                    FOREIGN KEY (`ProjectId`) REFERENCES `Projects`(`Id`)
+                    ON DELETE CASCADE,
+                UNIQUE KEY `UX_KeyNotes_ProjectId_Key` (`ProjectId`, `Key`)
+            ) ENGINE=InnoDB;
+            """;
+
+        await dbContext.Database.ExecuteSqlRawAsync(notesSql);
+    }
+
+    private static async Task EnsureTranslationHistoryTableAsync(TmsDbContext dbContext)
+    {
+        const string sql = """
+            CREATE TABLE IF NOT EXISTS `TranslationHistory` (
+                `Id` BIGINT NOT NULL AUTO_INCREMENT,
+                `ProjectId` CHAR(36) NOT NULL,
+                `BatchId` CHAR(36) NOT NULL,
+                `Key` VARCHAR(300) NOT NULL,
+                `LanguageCode` VARCHAR(10) NOT NULL,
+                `OldValue` VARCHAR(4000) NULL,
+                `OldOrigin` VARCHAR(20) NOT NULL,
+                `OldSourceHash` VARCHAR(64) NULL,
+                `NewValue` VARCHAR(4000) NULL,
+                `Origin` VARCHAR(20) NOT NULL,
+                `IsUndo` TINYINT(1) NOT NULL,
+                `CreatedAtUtc` DATETIME(6) NOT NULL,
+                PRIMARY KEY (`Id`),
+                CONSTRAINT `FK_TranslationHistory_Projects_ProjectId`
+                    FOREIGN KEY (`ProjectId`) REFERENCES `Projects`(`Id`)
+                    ON DELETE CASCADE,
+                KEY `IX_TranslationHistory_ProjectId_BatchId` (`ProjectId`, `BatchId`),
+                KEY `IX_TranslationHistory_ProjectId_Key_LanguageCode` (`ProjectId`, `Key`, `LanguageCode`)
+            ) ENGINE=InnoDB;
+            """;
+
+        await dbContext.Database.ExecuteSqlRawAsync(sql);
     }
 
     private static async Task EnsureTranslationUsageTableAsync(TmsDbContext dbContext)

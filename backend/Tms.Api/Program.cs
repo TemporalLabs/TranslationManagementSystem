@@ -3,6 +3,7 @@ using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.IdentityModel.Tokens;
 using Microsoft.OpenApi;
+using Tms.Api.Hosting;
 using Tms.Api.Services;
 using Tms.Infrastructure.Persistence;
 using Tms.Infrastructure.Security;
@@ -67,6 +68,9 @@ builder.Services.AddDbContext<TmsDbContext>(options =>
 
 builder.Services.AddScoped<IApiKeyValidator, ApiKeyValidator>();
 builder.Services.AddScoped<IJwtTokenService, JwtTokenService>();
+builder.Services.AddScoped<TranslationWriter>();
+builder.Services.AddScoped<ClaudeReview>();
+builder.Services.AddScoped<ClaudeTranslate>();
 builder.Services.AddScoped<ITranslationUsageService, TranslationUsageService>();
 builder.Services.AddHttpClient<IGoogleTranslateService, GoogleTranslateService>();
 builder.Services.AddSingleton<ProjectAutoTranslateSchedulerState>();
@@ -134,5 +138,7 @@ app.MapGet("/api/health", () => Results.Ok(new
     status = "ok",
     utc = DateTime.UtcNow
 })).AllowAnonymous();
+
+app.MapAdminSpaFallback();
 
 app.Run();

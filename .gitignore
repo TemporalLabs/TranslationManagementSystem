@@ -13,6 +13,9 @@ node_modules/
 *.user
 *.lscache
 
+# Working files of the translate-missing skill
+tms-translations/
+
 # Runtime logs
 gemini-debug.log
 gemini-errors-*.log

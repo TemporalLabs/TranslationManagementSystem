@@ -12,7 +12,7 @@ public interface IGoogleTranslateService
     Task<string> TranslateAsync(string sourceText, string sourceLanguage, string targetLanguage, CancellationToken cancellationToken);
     Task<IReadOnlyDictionary<string, string>> TranslateManyAsync(string sourceText, IReadOnlyCollection<string> targetLanguages, CancellationToken cancellationToken);
     Task<TranslateManyResult> TranslateManyWithUsageAsync(string sourceText, IReadOnlyCollection<string> targetLanguages, CancellationToken cancellationToken);
-    Task<TranslateLanguageBatchResult> TranslateBatchForLanguageWithUsageAsync(IReadOnlyDictionary<string, string> textsByKey, string targetLanguage, CancellationToken cancellationToken);
+    Task<TranslateLanguageBatchResult> TranslateBatchForLanguageWithUsageAsync(IReadOnlyDictionary<string, string> textsByKey, string targetLanguage, TranslationHints? hints, CancellationToken cancellationToken);
 }
 
 public sealed record TranslateManyResult(IReadOnlyDictionary<string, string> Translations, int TotalTokensUsed);
@@ -22,8 +22,6 @@ public sealed record TranslateLanguageBatchResult(IReadOnlyDictionary<string, st
 public sealed class GoogleTranslateService : IGoogleTranslateService
 {
     private const string DefaultModel = "gemini-2.5-flash";
-    private static readonly object LogSync = new();
-    private const int ErrorLogRetentionDays = 7;
     private static readonly JsonSerializerOptions GeminiJsonOptions = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
@@ -72,12 +70,18 @@ public sealed class GoogleTranslateService : IGoogleTranslateService
     private readonly HttpClient httpClient;
     private readonly IConfiguration configuration;
     private readonly IMemoryCache cache;
+    private readonly GeminiFileLog log;
 
     public GoogleTranslateService(HttpClient httpClient, IConfiguration configuration, IMemoryCache cache)
     {
         this.httpClient = httpClient ?? throw new ArgumentNullException(nameof(httpClient));
         this.configuration = configuration ?? throw new ArgumentNullException(nameof(configuration));
         this.cache = cache ?? throw new ArgumentNullException(nameof(cache));
+        log = new GeminiFileLog(
+            AppContext.BaseDirectory,
+            Directory.GetCurrentDirectory(),
+            configuration.GetValue("Gemini:LogResponses", false),
+            maxDebugBytes: 5_000_000);
     }
 
     public async Task<string> TranslateAsync(string sourceText, string sourceLanguage, string targetLanguage, CancellationToken cancellationToken)
@@ -148,6 +152,7 @@ public sealed class GoogleTranslateService : IGoogleTranslateService
     public async Task<TranslateLanguageBatchResult> TranslateBatchForLanguageWithUsageAsync(
         IReadOnlyDictionary<string, string> textsByKey,
         string targetLanguage,
+        TranslationHints? hints,
         CancellationToken cancellationToken)
     {
         if (textsByKey is null || textsByKey.Count == 0)
@@ -170,7 +175,7 @@ public sealed class GoogleTranslateService : IGoogleTranslateService
             throw new ArgumentException("At least one non-empty text is required.", nameof(textsByKey));
         }
 
-        var prompt = BuildSingleLanguageBatchPrompt(normalizedTexts, normalizedLanguage);
+        var prompt = BuildSingleLanguageBatchPrompt(normalizedTexts, normalizedLanguage, hints);
         var (values, tokensUsed) = await ExecuteStructuredTranslationAsync(
             prompt,
             normalizedTexts.Keys.ToArray(),
@@ -235,7 +240,7 @@ public sealed class GoogleTranslateService : IGoogleTranslateService
                         budgetCts.Token,
                         transientRetries);
 
-                    LogGeminiResponse(stage, model, attempt + 1, responseText);
+                    log.Response(stage, model, attempt + 1, responseText);
                     totalTokensUsed += ExtractTokenUsage(responseText);
 
                     if (!isSuccessStatusCode)
@@ -459,14 +464,28 @@ public sealed class GoogleTranslateService : IGoogleTranslateService
         return string.Join("\n", parts);
     }
 
-    private static string BuildSingleLanguageBatchPrompt(IReadOnlyDictionary<string, string> textsByKey, string targetLanguage)
+    private static string BuildSingleLanguageBatchPrompt(
+        IReadOnlyDictionary<string, string> textsByKey,
+        string targetLanguage,
+        TranslationHints? hints)
     {
-        var items = JsonSerializer.Serialize(textsByKey.Select(x => new { key = x.Key, value = x.Value }));
+        var items = JsonSerializer.Serialize(
+            textsByKey.Select(x => new { key = x.Key, value = x.Value, note = hints?.NoteFor(x.Key) }),
+            GeminiJsonOptions);
+        var terms = hints?.TermsIn(textsByKey.Values.ToList(), targetLanguage) ?? [];
+        var glossary = terms.Count == 0
+            ? string.Empty
+            : "Glossary. Use these translations; keep a term without one exactly as it is:\n" +
+              JsonSerializer.Serialize(
+                  terms.Select(x => new { term = x.Term, translation = x.Translation.Length == 0 ? null : x.Translation }),
+                  GeminiJsonOptions) + "\n";
 
         return
             $"Translate each item's \"value\" from the source language into {targetLanguage}.\n" +
             "Return exactly one output item per input item, preserving the same \"key\".\n" +
             "Translate every item. Do not omit, merge or reorder items.\n" +
+            "A \"note\" explains where the text is used. Do not translate it.\n" +
+            glossary +
             $"Items:\n{items}";
     }
 
@@ -529,7 +548,7 @@ public sealed class GoogleTranslateService : IGoogleTranslateService
             var backoffMs = (int)Math.Min(8000, baseDelayMs * Math.Pow(2, attempt)) + Random.Shared.Next(0, 250);
             var delayMs = Math.Min(Math.Max(serverDelayMs ?? backoffMs, backoffMs), maxRetryDelayMs);
 
-            LogDebug($"[Gemini] Transient status {(int)response.StatusCode}; retrying in {delayMs}ms " +
+            log.Debug($"[Gemini] Transient status {(int)response.StatusCode}; retrying in {delayMs}ms " +
                      $"(attempt {attempt + 1}/{transientRetries + 1}, serverRequested={serverDelayMs?.ToString() ?? "n/a"}ms).");
             await Task.Delay(delayMs, cancellationToken);
         }
@@ -674,7 +693,7 @@ public sealed class GoogleTranslateService : IGoogleTranslateService
                 or GeminiTruncatedResponseException or GeminiContentBlockedException)
             {
                 // The caller keeps whatever the first pass produced; this pass is an improvement, not a gate.
-                LogDebug($"[Gemini] Strict retry failed for '{language}': {ex.Message}");
+                log.Debug($"[Gemini] Strict retry failed for '{language}': {ex.Message}");
             }
         }
 
@@ -710,14 +729,7 @@ public sealed class GoogleTranslateService : IGoogleTranslateService
             $"Items:\n{items}";
     }
 
-    private static void LogGeminiResponse(string stage, string model, int attempt, string responseText)
-    {
-        LogDebug($"[Gemini][{stage}][model={model}][attempt={attempt}] full response START");
-        LogDebug(responseText);
-        LogDebug($"[Gemini][{stage}][model={model}][attempt={attempt}] full response END");
-    }
-
-    private static void LogGeminiError(
+    private void LogGeminiError(
         string stage,
         string? model,
         int attempt,
@@ -726,93 +738,16 @@ public sealed class GoogleTranslateService : IGoogleTranslateService
         string? requestId,
         string message)
     {
-        try
-        {
-            var logPath = GetErrorLogPath();
-            var statusText = statusCode.HasValue ? ((int)statusCode.Value).ToString() : "n/a";
-            var durationText = durationMs.HasValue ? durationMs.Value.ToString() : "n/a";
-            var modelText = string.IsNullOrWhiteSpace(model) ? "n/a" : model;
-            var requestText = string.IsNullOrWhiteSpace(requestId) ? "n/a" : requestId;
-            var safeMessage = message?.Replace(Environment.NewLine, " ", StringComparison.Ordinal) ?? string.Empty;
-
-            var line = string.Join(
-                " | ",
-                $"utc={DateTime.UtcNow:O}",
-                $"stage={stage}",
-                $"model={modelText}",
-                $"attempt={attempt}",
-                $"status={statusText}",
-                $"durationMs={durationText}",
-                $"requestId={requestText}",
-                $"message={Truncate(safeMessage, 800)}");
-
-            lock (LogSync)
-            {
-                Directory.CreateDirectory(Path.GetDirectoryName(logPath) ?? Directory.GetCurrentDirectory());
-                File.AppendAllText(logPath, line + Environment.NewLine);
-                CleanupOldErrorLogs();
-            }
-        }
-        catch
-        {
-            // Ignore logging IO failures.
-        }
-    }
-
-    private static void LogDebug(string message)
-    {
-        Console.WriteLine(message);
-
-        try
-        {
-            var logPath = Path.Combine(AppContext.BaseDirectory, "gemini-debug.log");
-            lock (LogSync)
-            {
-                File.AppendAllText(logPath, $"{DateTime.UtcNow:O} {message}{Environment.NewLine}");
-            }
-        }
-        catch
-        {
-            // Ignore logging IO failures.
-        }
-    }
-
-    private static string GetErrorLogPath()
-    {
-        var baseDir = Directory.GetCurrentDirectory();
-        var fileName = $"gemini-errors-{DateTime.UtcNow:yyyy-MM-dd}.log";
-        return Path.Combine(baseDir, fileName);
-    }
-
-    private static void CleanupOldErrorLogs()
-    {
-        var baseDir = Directory.GetCurrentDirectory();
-        if (!Directory.Exists(baseDir))
-        {
-            return;
-        }
-
-        var cutoff = DateTime.UtcNow.Date.AddDays(-ErrorLogRetentionDays);
-        foreach (var file in Directory.EnumerateFiles(baseDir, "gemini-errors-*.log"))
-        {
-            var name = Path.GetFileNameWithoutExtension(file);
-            var parts = name.Split('-', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-            if (parts.Length < 3)
-            {
-                continue;
-            }
-
-            var datePart = parts[^1];
-            if (!DateTime.TryParse(datePart, out var parsedDate))
-            {
-                continue;
-            }
-
-            if (parsedDate < cutoff)
-            {
-                File.Delete(file);
-            }
-        }
+        log.Error(string.Join(
+            " | ",
+            $"utc={DateTime.UtcNow:O}",
+            $"stage={stage}",
+            $"model={(string.IsNullOrWhiteSpace(model) ? "n/a" : model)}",
+            $"attempt={attempt}",
+            $"status={(statusCode.HasValue ? ((int)statusCode.Value).ToString() : "n/a")}",
+            $"durationMs={durationMs?.ToString() ?? "n/a"}",
+            $"requestId={(string.IsNullOrWhiteSpace(requestId) ? "n/a" : requestId)}",
+            $"message={Truncate(message.ReplaceLineEndings(" "), 800)}"));
     }
 
     private static string? GetRequestId(HttpResponseMessage response)

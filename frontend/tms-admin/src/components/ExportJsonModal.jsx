@@ -1,13 +1,6 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useMemo, useState } from 'react'
 
-function ExportJsonModal({
-  isOpen,
-  languages,
-  defaultLanguageCode,
-  onClose,
-  onExport,
-  isSubmitting,
-}) {
+function ExportJsonModal({ isOpen, languages, defaultLanguageCode, ...formProps }) {
   const normalizedDefault = (defaultLanguageCode || 'en').trim().toLowerCase()
 
   const exportOptions = useMemo(
@@ -18,30 +11,28 @@ function ExportJsonModal({
     [languages, normalizedDefault],
   )
 
-  const completeOptions = useMemo(
-    () => [normalizedDefault, ...exportOptions],
-    [normalizedDefault, exportOptions],
-  )
-
-  const [mode, setMode] = useState('complete')
-  const [selectedLanguages, setSelectedLanguages] = useState([])
-  const [error, setError] = useState('')
-
-  const selectableOptions = mode === 'complete' ? completeOptions : exportOptions
-
-  useEffect(() => {
-    if (!isOpen) {
-      return
-    }
-
-    setMode('complete')
-    setSelectedLanguages(exportOptions)
-    setError('')
-  }, [isOpen, exportOptions])
-
   if (!isOpen) {
     return null
   }
+
+  // Mounted only while open and keyed by its options, so the form starts fresh each time.
+  return (
+    <ExportJsonForm
+      key={exportOptions.join('|')}
+      exportOptions={exportOptions}
+      normalizedDefault={normalizedDefault}
+      {...formProps}
+    />
+  )
+}
+
+function ExportJsonForm({ exportOptions, normalizedDefault, onClose, onExport, isSubmitting }) {
+  const [mode, setMode] = useState('complete')
+  const [selectedLanguages, setSelectedLanguages] = useState(exportOptions)
+  const [error, setError] = useState('')
+
+  const selectableOptions =
+    mode === 'complete' ? [normalizedDefault, ...exportOptions] : exportOptions
 
   function toggleLanguage(language) {
     setSelectedLanguages((current) =>

@@ -208,50 +208,14 @@ public sealed class ProjectAutoTranslateScheduler(
             return false;
         }
 
-        var baseRows = await dbContext.Translations
-            .AsNoTracking()
-            .Where(x => x.ProjectId == settings.ProjectId && x.LanguageCode == baseLanguage)
-            .Select(x => new { x.Key, x.Value })
-            .ToListAsync(cancellationToken);
+        var textsToTranslate = await TranslationState.FindTextsToTranslateAsync(
+            dbContext,
+            settings.ProjectId,
+            baseLanguage,
+            targetLanguages,
+            cancellationToken);
 
-        var baseTexts = baseRows
-            .Where(x => !string.IsNullOrWhiteSpace(x.Key) && !string.IsNullOrWhiteSpace(x.Value))
-            .ToDictionary(x => x.Key.Trim(), x => x.Value.Trim(), StringComparer.Ordinal);
-
-        if (baseTexts.Count == 0)
-        {
-            await UpdateNextRunAsync(dbContext, settings.ProjectId, now, scheduleMinutes, cancellationToken);
-            return false;
-        }
-
-        var baseKeys = baseTexts.Keys.ToArray();
-        var existingTranslations = await dbContext.Translations
-            .AsNoTracking()
-            .Where(x => x.ProjectId == settings.ProjectId
-                && targetLanguages.Contains(x.LanguageCode)
-                && baseKeys.Contains(x.Key))
-            .Select(x => new { x.Key, x.LanguageCode, x.Value })
-            .ToListAsync(cancellationToken);
-
-        var existingMap = existingTranslations.ToDictionary(
-            x => $"{x.Key}::{x.LanguageCode}",
-            x => x.Value,
-            StringComparer.Ordinal);
-
-        var missingKeys = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var language in targetLanguages)
-        {
-            foreach (var key in baseKeys)
-            {
-                var mapKey = $"{key}::{language}";
-                if (!existingMap.TryGetValue(mapKey, out var value) || string.IsNullOrWhiteSpace(value))
-                {
-                    missingKeys.Add(key);
-                }
-            }
-        }
-
-        if (missingKeys.Count == 0)
+        if (textsToTranslate.Count == 0)
         {
             await UpdateNextRunAsync(dbContext, settings.ProjectId, now, scheduleMinutes, cancellationToken);
             return false;
@@ -279,15 +243,10 @@ public sealed class ProjectAutoTranslateScheduler(
 
         var maxKeysByRequest = requestsPerLanguage * keysPerChunk;
 
-        var selectedKeys = missingKeys
-            .OrderBy(x => x, StringComparer.Ordinal)
+        var texts = textsToTranslate
+            .OrderBy(x => x.Key, StringComparer.Ordinal)
             .Take(maxKeysByRequest)
-            .ToArray();
-
-        var texts = selectedKeys.ToDictionary(
-            key => key,
-            key => baseTexts[key],
-            StringComparer.Ordinal);
+            .ToDictionary(x => x.Key, x => x.Value, StringComparer.Ordinal);
 
         var totalChunks = Math.Max(1, targetLanguages.Length * (int)Math.Ceiling(texts.Count / (double)keysPerChunk));
 

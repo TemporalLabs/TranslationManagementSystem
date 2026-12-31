@@ -15,6 +15,9 @@ public sealed class TmsDbContext : DbContext
     public DbSet<ProjectLanguage> ProjectLanguages => Set<ProjectLanguage>();
     public DbSet<Language> Languages => Set<Language>();
     public DbSet<Translation> Translations => Set<Translation>();
+    public DbSet<TranslationHistory> TranslationHistory => Set<TranslationHistory>();
+    public DbSet<GlossaryTerm> GlossaryTerms => Set<GlossaryTerm>();
+    public DbSet<KeyNote> KeyNotes => Set<KeyNote>();
     public DbSet<TranslationJob> TranslationJobs => Set<TranslationJob>();
     public DbSet<TranslationUsage> TranslationUsages => Set<TranslationUsage>();
     public DbSet<TranslationUsageEvent> TranslationUsageEvents => Set<TranslationUsageEvent>();
@@ -84,6 +87,11 @@ public sealed class TmsDbContext : DbContext
             entity.Property(x => x.LanguageCode).HasMaxLength(10).IsRequired();
             entity.Property(x => x.Value).HasMaxLength(4000).IsRequired();
             entity.Property(x => x.UpdatedAtUtc).IsRequired();
+            entity.Property(x => x.Origin).HasConversion<string>().HasMaxLength(20).HasDefaultValue(TranslationOrigin.Unknown);
+            entity.Property(x => x.SourceHash).HasMaxLength(64);
+            entity.Property(x => x.IssueCode).HasMaxLength(30);
+            entity.Property(x => x.IssueNote).HasMaxLength(500);
+            entity.Property(x => x.Suggestion).HasColumnType("text");
 
             entity.HasOne(x => x.Project)
                 .WithMany(x => x.Translations)
@@ -92,6 +100,59 @@ public sealed class TmsDbContext : DbContext
 
             entity.HasIndex(x => new { x.ProjectId, x.Key, x.LanguageCode }).IsUnique();
             entity.HasIndex(x => new { x.ProjectId, x.LanguageCode });
+        });
+
+        modelBuilder.Entity<TranslationHistory>(entity =>
+        {
+            entity.ToTable("TranslationHistory");
+            entity.HasKey(x => x.Id);
+            entity.Property(x => x.Key).HasMaxLength(300).IsRequired();
+            entity.Property(x => x.LanguageCode).HasMaxLength(10).IsRequired();
+            entity.Property(x => x.OldValue).HasMaxLength(4000);
+            entity.Property(x => x.OldOrigin).HasConversion<string>().HasMaxLength(20).IsRequired();
+            entity.Property(x => x.OldSourceHash).HasMaxLength(64);
+            entity.Property(x => x.NewValue).HasMaxLength(4000);
+            entity.Property(x => x.Origin).HasConversion<string>().HasMaxLength(20).IsRequired();
+            entity.Property(x => x.CreatedAtUtc).IsRequired();
+
+            entity.HasOne<Project>()
+                .WithMany()
+                .HasForeignKey(x => x.ProjectId)
+                .OnDelete(DeleteBehavior.Cascade);
+
+            entity.HasIndex(x => new { x.ProjectId, x.BatchId });
+            entity.HasIndex(x => new { x.ProjectId, x.Key, x.LanguageCode });
+        });
+
+        modelBuilder.Entity<GlossaryTerm>(entity =>
+        {
+            entity.ToTable("GlossaryTerms");
+            entity.HasKey(x => x.Id);
+            entity.Property(x => x.Term).HasMaxLength(200).IsRequired();
+            entity.Property(x => x.LanguageCode).HasMaxLength(10).IsRequired();
+            entity.Property(x => x.Translation).HasMaxLength(200).IsRequired();
+
+            entity.HasOne<Project>()
+                .WithMany()
+                .HasForeignKey(x => x.ProjectId)
+                .OnDelete(DeleteBehavior.Cascade);
+
+            entity.HasIndex(x => new { x.ProjectId, x.Term, x.LanguageCode }).IsUnique();
+        });
+
+        modelBuilder.Entity<KeyNote>(entity =>
+        {
+            entity.ToTable("KeyNotes");
+            entity.HasKey(x => x.Id);
+            entity.Property(x => x.Key).HasMaxLength(300).IsRequired();
+            entity.Property(x => x.Note).HasMaxLength(500).IsRequired();
+
+            entity.HasOne<Project>()
+                .WithMany()
+                .HasForeignKey(x => x.ProjectId)
+                .OnDelete(DeleteBehavior.Cascade);
+
+            entity.HasIndex(x => new { x.ProjectId, x.Key }).IsUnique();
         });
 
         modelBuilder.Entity<TranslationJob>(entity =>

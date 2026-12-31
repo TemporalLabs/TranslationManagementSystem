@@ -4,7 +4,6 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Caching.Memory;
 using System.Net;
 using System.Text.Json;
-using System.Text.RegularExpressions;
 using Tms.Api.Models.Translations;
 using Tms.Api.Services;
 using Tms.Domain.Entities;
@@ -20,6 +19,7 @@ public sealed class TranslationsController(
     IApiKeyValidator apiKeyValidator,
     IGoogleTranslateService googleTranslateService,
     ITranslationUsageService translationUsageService,
+    TranslationWriter translationWriter,
     IMemoryCache cache,
     IConfiguration configuration) : ControllerBase
 {
@@ -49,8 +49,8 @@ public sealed class TranslationsController(
             return Unauthorized("Invalid API key.");
         }
 
-        var cacheKey = $"translations:{projectId}:{normalizedLanguage}";
-        if (cache.TryGetValue(cacheKey, out Dictionary<string, string>? cached) && cached is not null)
+        var cachedLanguages = TranslationCache.ForProject(cache, projectId);
+        if (cachedLanguages.TryGetValue(normalizedLanguage, out var cached))
         {
             return Ok(cached);
         }
@@ -75,7 +75,7 @@ public sealed class TranslationsController(
             .ToListAsync(cancellationToken);
 
         var defaultTranslations = defaultTranslationRows
-            .ToDictionary(x => x.Key, x => NormalizeTranslationValue(x.Value), StringComparer.Ordinal);
+            .ToDictionary(x => x.Key, x => TranslationState.Normalize(x.Value), StringComparer.Ordinal);
 
         var requestedTranslationRows = await dbContext.Translations
             .AsNoTracking()
@@ -84,7 +84,7 @@ public sealed class TranslationsController(
             .ToListAsync(cancellationToken);
 
         var requestedTranslations = requestedTranslationRows
-            .ToDictionary(x => x.Key, x => NormalizeTranslationValue(x.Value), StringComparer.Ordinal);
+            .ToDictionary(x => x.Key, x => TranslationState.Normalize(x.Value), StringComparer.Ordinal);
 
         Dictionary<string, string> responseTranslations;
 
@@ -94,15 +94,10 @@ public sealed class TranslationsController(
         }
         else
         {
-            responseTranslations = new Dictionary<string, string>(defaultTranslations, StringComparer.Ordinal);
-
-            foreach (var translation in requestedTranslations)
-            {
-                responseTranslations[translation.Key] = translation.Value;
-            }
+            responseTranslations = MergeOverDefaults(defaultTranslations, requestedTranslations);
         }
 
-        cache.Set(cacheKey, responseTranslations, TimeSpan.FromMinutes(10));
+        cachedLanguages[normalizedLanguage] = responseTranslations;
         return Ok(responseTranslations);
     }
 
@@ -133,6 +128,7 @@ public sealed class TranslationsController(
 
         int total;
         List<object> data;
+        var notes = new Dictionary<string, string>(StringComparer.Ordinal);
 
         if (projectId.HasValue)
         {
@@ -160,9 +156,25 @@ public sealed class TranslationsController(
                     x.Key,
                     x.LanguageCode,
                     x.Value,
-                    x.UpdatedAtUtc
+                    x.UpdatedAtUtc,
+                    x.Origin,
+                    x.SourceHash
                 })
                 .ToListAsync(cancellationToken);
+
+            notes = await dbContext.KeyNotes
+                .AsNoTracking()
+                .Where(x => x.ProjectId == projectId.Value && pagedKeys.Contains(x.Key))
+                .ToDictionaryAsync(x => x.Key, x => x.Note, cancellationToken);
+
+            var defaultLanguage = await dbContext.Projects
+                .AsNoTracking()
+                .Where(x => x.Id == projectId.Value)
+                .Select(x => x.DefaultLanguageCode)
+                .SingleOrDefaultAsync(cancellationToken);
+            var sources = rawData
+                .Where(x => string.Equals(x.LanguageCode, defaultLanguage?.Trim(), StringComparison.OrdinalIgnoreCase))
+                .ToDictionary(x => x.Key, x => x.Value, StringComparer.Ordinal);
 
             data = rawData
                 .Select(x => (object)new
@@ -171,8 +183,10 @@ public sealed class TranslationsController(
                     x.ProjectId,
                     x.Key,
                     x.LanguageCode,
-                    Value = NormalizeTranslationValue(x.Value),
-                    x.UpdatedAtUtc
+                    Value = TranslationState.Normalize(x.Value),
+                    x.UpdatedAtUtc,
+                    Origin = x.Origin.ToString(),
+                    IsOutdated = TranslationState.IsOutdated(x.Value, x.SourceHash, sources.GetValueOrDefault(x.Key))
                 })
                 .ToList();
         }
@@ -204,7 +218,7 @@ public sealed class TranslationsController(
                     x.ProjectId,
                     x.Key,
                     x.LanguageCode,
-                    Value = NormalizeTranslationValue(x.Value),
+                    Value = TranslationState.Normalize(x.Value),
                     x.UpdatedAtUtc
                 })
                 .ToList();
@@ -215,7 +229,8 @@ public sealed class TranslationsController(
             total,
             page,
             pageSize,
-            items = data
+            items = data,
+            notes
         });
     }
 
@@ -310,15 +325,6 @@ public sealed class TranslationsController(
             return BadRequest("Cannot delete the project's base language.");
         }
 
-        var translations = await dbContext.Translations
-            .Where(x => x.ProjectId == projectId && x.LanguageCode == normalizedLanguage)
-            .ToListAsync(cancellationToken);
-
-        if (translations.Count > 0)
-        {
-            dbContext.Translations.RemoveRange(translations);
-        }
-
         var registrations = await dbContext.ProjectLanguages
             .Where(x => x.ProjectId == projectId && x.LanguageCode == normalizedLanguage)
             .ToListAsync(cancellationToken);
@@ -328,16 +334,15 @@ public sealed class TranslationsController(
             dbContext.ProjectLanguages.RemoveRange(registrations);
         }
 
-        await dbContext.SaveChangesAsync(cancellationToken);
-
-        var cacheKey = $"translations:{projectId}:{normalizedLanguage}";
-        cache.Remove(cacheKey);
+        // Saves the removed registrations as well.
+        var deleted = await translationWriter.DeleteLanguageAsync(projectId, normalizedLanguage, cancellationToken);
 
         return Ok(new
         {
             projectId,
             languageCode = normalizedLanguage,
-            deletedTranslations = translations.Count,
+            batchId = deleted.BatchId,
+            deletedTranslations = deleted.Deleted,
             deletedRegistrations = registrations.Count
         });
     }
@@ -418,14 +423,14 @@ public sealed class TranslationsController(
 
         var normalizedBaseLanguage = baseLanguageCode.Trim().ToLowerInvariant();
 
-        var baseKeys = await dbContext.Translations
+        var baseTexts = (await dbContext.Translations
             .AsNoTracking()
             .Where(x => x.ProjectId == projectId && x.LanguageCode == normalizedBaseLanguage)
-            .Select(x => x.Key)
-            .Distinct()
-            .ToListAsync(cancellationToken);
+            .Select(x => new { x.Key, x.Value })
+            .ToListAsync(cancellationToken))
+            .ToDictionary(x => x.Key, x => x.Value, StringComparer.Ordinal);
 
-        var totalBaseKeys = baseKeys.Count;
+        var totalBaseKeys = baseTexts.Count;
 
         var translationLanguages = await dbContext.Translations
             .AsNoTracking()
@@ -454,28 +459,26 @@ public sealed class TranslationsController(
             languages.Insert(0, normalizedBaseLanguage);
         }
 
-        var presentByLanguage = new Dictionary<string, int>(StringComparer.Ordinal);
-
-        if (totalBaseKeys > 0)
-        {
-            var counts = await dbContext.Translations
-                .AsNoTracking()
-                .Where(x => x.ProjectId == projectId && baseKeys.Contains(x.Key))
-                .GroupBy(x => x.LanguageCode)
-                .Select(g => new
-                {
-                    LanguageCode = g.Key,
-                    PresentKeys = g.Select(x => x.Key).Distinct().Count()
-                })
-                .ToListAsync(cancellationToken);
-
-            presentByLanguage = counts.ToDictionary(x => x.LanguageCode, x => x.PresentKeys, StringComparer.Ordinal);
-        }
+        // Only cells of existing base keys count, and a blank cell is a missing one.
+        var cells = (await dbContext.Translations
+            .AsNoTracking()
+            .Where(x => x.ProjectId == projectId)
+            .Select(x => new { x.Key, x.LanguageCode, x.Value, x.Origin, x.SourceHash })
+            .ToListAsync(cancellationToken))
+            .Where(x => baseTexts.ContainsKey(x.Key) && !string.IsNullOrWhiteSpace(x.Value))
+            .Select(x => new
+            {
+                x.LanguageCode,
+                x.Origin,
+                IsOutdated = TranslationState.IsOutdated(x.Value, x.SourceHash, baseTexts[x.Key])
+            })
+            .ToList();
+        var cellsByLanguage = cells.ToLookup(x => x.LanguageCode, StringComparer.Ordinal);
 
         var items = languages
             .Select(language =>
             {
-                var present = presentByLanguage.TryGetValue(language, out var value) ? value : 0;
+                var present = cellsByLanguage[language].Count();
                 var missing = Math.Max(totalBaseKeys - present, 0);
                 var completionPercent = totalBaseKeys == 0
                     ? 0
@@ -486,6 +489,7 @@ public sealed class TranslationsController(
                     languageCode = language,
                     presentKeys = present,
                     missingKeys = missing,
+                    outdatedKeys = cellsByLanguage[language].Count(x => x.IsOutdated),
                     completionPercent
                 };
             })
@@ -498,6 +502,7 @@ public sealed class TranslationsController(
             projectId,
             baseLanguageCode = normalizedBaseLanguage,
             totalBaseKeys,
+            outdatedUnknownOrigin = cells.Count(x => x.IsOutdated && x.Origin == TranslationOrigin.Unknown),
             languages = items
         });
     }
@@ -548,41 +553,12 @@ public sealed class TranslationsController(
             return BadRequest("A maximum of 25 target languages is allowed per request.");
         }
 
-        var languageScope = normalizedTargets
-            .Concat(new[] { normalizedBaseLanguage })
-            .ToArray();
-
-        var rows = await dbContext.Translations
-            .AsNoTracking()
-            .Where(x => x.ProjectId == projectId && languageScope.Contains(x.LanguageCode))
-            .Select(x => new { x.Key, x.LanguageCode, x.Value })
-            .ToListAsync(cancellationToken);
-
-        var texts = new Dictionary<string, string>(StringComparer.Ordinal);
-
-        foreach (var keyGroup in rows.GroupBy(x => x.Key, StringComparer.Ordinal))
-        {
-            var baseEntry = keyGroup.FirstOrDefault(x => x.LanguageCode == normalizedBaseLanguage);
-            var baseText = NormalizeTranslationValue(baseEntry?.Value);
-
-            if (string.IsNullOrWhiteSpace(baseText))
-            {
-                continue;
-            }
-
-            var targetsByLanguage = keyGroup
-                .Where(x => x.LanguageCode != normalizedBaseLanguage)
-                .ToDictionary(x => x.LanguageCode, x => NormalizeTranslationValue(x.Value), StringComparer.Ordinal);
-
-            var hasMissingTarget = normalizedTargets.Any(language =>
-                !targetsByLanguage.TryGetValue(language, out var translated)
-                || string.IsNullOrWhiteSpace(translated));
-
-            if (hasMissingTarget)
-            {
-                texts[keyGroup.Key] = baseText;
-            }
-        }
+        var texts = await TranslationState.FindTextsToTranslateAsync(
+            dbContext,
+            projectId,
+            normalizedBaseLanguage,
+            normalizedTargets,
+            cancellationToken);
 
         return Ok(new
         {
@@ -654,7 +630,7 @@ public sealed class TranslationsController(
             .GroupBy(x => x.LanguageCode)
             .ToDictionary(
                 g => g.Key,
-                g => g.ToDictionary(x => x.Key, x => NormalizeTranslationValue(x.Value), StringComparer.Ordinal),
+                g => g.ToDictionary(x => x.Key, x => TranslationState.Normalize(x.Value), StringComparer.Ordinal),
                 StringComparer.Ordinal);
 
         groupedByLanguage.TryGetValue(normalizedBaseLanguage, out var baseMap);
@@ -698,11 +674,7 @@ public sealed class TranslationsController(
                 }
                 else
                 {
-                    exportMap = new Dictionary<string, string>(baseMap, StringComparer.Ordinal);
-                    foreach (var pair in languageMap)
-                    {
-                        exportMap[pair.Key] = pair.Value;
-                    }
+                    exportMap = MergeOverDefaults(baseMap, languageMap);
                 }
             }
             else
@@ -768,67 +740,29 @@ public sealed class TranslationsController(
             .Select(x => new
             {
                 Key = x.Key.Trim(),
-                Value = NormalizeTranslationValue(ConvertJsonElementToString(x.Value))
+                Value = TranslationState.Normalize(ConvertJsonElementToString(x.Value))
             })
             .ToList();
 
-        var keys = normalizedEntries.Select(x => x.Key).Distinct().ToList();
-
-        var existingRows = await dbContext.Translations
-            .Where(x => x.ProjectId == projectId && x.LanguageCode == normalizedLanguage && keys.Contains(x.Key))
-            .ToDictionaryAsync(x => x.Key, cancellationToken);
-
-        var inserted = 0;
-        var updated = 0;
-        var skipped = 0;
-
-        foreach (var entry in normalizedEntries)
-        {
-            if (string.IsNullOrWhiteSpace(entry.Value))
-            {
-                skipped++;
-                continue;
-            }
-
-            if (existingRows.TryGetValue(entry.Key, out var existing))
-            {
-                if (!string.Equals(existing.Value, entry.Value, StringComparison.Ordinal))
-                {
-                    existing.Value = entry.Value;
-                    existing.UpdatedAtUtc = DateTime.UtcNow;
-                    updated++;
-                }
-                else
-                {
-                    skipped++;
-                }
-
-                continue;
-            }
-
-            dbContext.Translations.Add(new Translation
-            {
-                ProjectId = projectId,
-                Key = entry.Key,
-                LanguageCode = normalizedLanguage,
-                Value = entry.Value,
-                UpdatedAtUtc = DateTime.UtcNow
-            });
-
-            inserted++;
-        }
-
-        await dbContext.SaveChangesAsync(cancellationToken);
-        InvalidateCache(projectId, normalizedLanguage);
+        var writes = normalizedEntries
+            .Where(x => !string.IsNullOrWhiteSpace(x.Value))
+            .Select(x => new TranslationWrite(x.Key, normalizedLanguage, x.Value))
+            .ToList();
+        var result = await translationWriter.SaveAsync(
+            projectId,
+            writes,
+            TranslationOrigin.Import,
+            cancellationToken: cancellationToken);
 
         return Ok(new
         {
             projectId,
             languageCode = normalizedLanguage,
             fileName = file.FileName,
-            inserted,
-            updated,
-            skipped,
+            batchId = result.BatchId,
+            inserted = result.Inserted,
+            updated = result.Updated,
+            skipped = result.Skipped + normalizedEntries.Count - writes.Count,
             total = normalizedEntries.Count
         });
     }
@@ -844,44 +778,20 @@ public sealed class TranslationsController(
 
         var normalizedLanguage = request.LanguageCode.Trim().ToLowerInvariant();
         var normalizedKey = request.Key.Trim();
-        var normalizedValue = NormalizeTranslationValue(request.Value);
-
-        var existing = await dbContext.Translations
-            .SingleOrDefaultAsync(
-                x => x.ProjectId == request.ProjectId
-                    && x.Key == normalizedKey
-                    && x.LanguageCode == normalizedLanguage,
-                cancellationToken);
-
-        if (existing is null)
-        {
-            existing = new Translation
-            {
-                ProjectId = request.ProjectId,
-                Key = normalizedKey,
-                LanguageCode = normalizedLanguage,
-                Value = normalizedValue,
-                UpdatedAtUtc = DateTime.UtcNow
-            };
-
-            dbContext.Translations.Add(existing);
-        }
-        else
-        {
-            existing.Value = normalizedValue;
-            existing.UpdatedAtUtc = DateTime.UtcNow;
-        }
+        var normalizedValue = TranslationState.Normalize(request.Value);
 
         try
         {
-            await dbContext.SaveChangesAsync(cancellationToken);
+            await translationWriter.SaveAsync(
+                request.ProjectId,
+                [new TranslationWrite(normalizedKey, normalizedLanguage, normalizedValue)],
+                TranslationOrigin.Human,
+                cancellationToken: cancellationToken);
         }
         catch (DbUpdateException)
         {
             return Conflict("Duplicate translation detected for ProjectId + Key + LanguageCode.");
         }
-
-        InvalidateCache(request.ProjectId, normalizedLanguage);
 
         return Ok();
     }
@@ -905,36 +815,18 @@ public sealed class TranslationsController(
 
         var normalizedKey = key.Trim();
 
-        var rows = await dbContext.Translations
-            .Where(x => x.ProjectId == projectId && x.Key == normalizedKey)
-            .ToListAsync(cancellationToken);
-
-        if (rows.Count == 0)
+        var deleted = await translationWriter.DeleteKeyAsync(projectId, normalizedKey, cancellationToken);
+        if (deleted.Deleted == 0)
         {
             return NotFound("Key not found.");
-        }
-
-        dbContext.Translations.RemoveRange(rows);
-        await dbContext.SaveChangesAsync(cancellationToken);
-
-        var languages = rows
-            .Select(x => x.LanguageCode)
-            .Where(x => !string.IsNullOrWhiteSpace(x))
-            .Select(x => x.Trim().ToLowerInvariant())
-            .Distinct(StringComparer.Ordinal)
-            .ToList();
-
-        foreach (var language in languages)
-        {
-            var cacheKey = $"translations:{projectId}:{language}";
-            cache.Remove(cacheKey);
         }
 
         return Ok(new
         {
             projectId,
             key = normalizedKey,
-            deletedRows = rows.Count
+            batchId = deleted.BatchId,
+            deletedRows = deleted.Deleted
         });
     }
 
@@ -950,36 +842,32 @@ public sealed class TranslationsController(
         var sourceLanguageCode = request.SourceLanguageCode.Trim().ToLowerInvariant();
         var targetLanguageCode = request.TargetLanguageCode.Trim().ToLowerInvariant();
 
-        var sourceTranslations = await dbContext.Translations
-            .Where(x => x.ProjectId == request.ProjectId && x.LanguageCode == sourceLanguageCode)
-            .ToListAsync(cancellationToken);
+        var texts = await TranslationState.FindTextsToTranslateAsync(
+            dbContext,
+            request.ProjectId,
+            sourceLanguageCode,
+            [targetLanguageCode],
+            cancellationToken);
 
-        var existingTargetKeys = new HashSet<string>(await dbContext.Translations
-            .Where(x => x.ProjectId == request.ProjectId && x.LanguageCode == targetLanguageCode)
-            .Select(x => x.Key)
-            .ToListAsync(cancellationToken));
-
-        var inserted = 0;
+        var writes = new List<TranslationWrite>();
+        var rejected = 0;
         try
         {
-            foreach (var source in sourceTranslations.Where(x => !existingTargetKeys.Contains(x.Key)))
+            foreach (var (key, text) in texts)
             {
                 var translated = await googleTranslateService.TranslateAsync(
-                    source.Value,
+                    text,
                     sourceLanguageCode,
                     targetLanguageCode,
                     cancellationToken);
 
-                dbContext.Translations.Add(new Translation
+                if (TranslationSanity.RejectionReason(text, translated, targetLanguageCode) is not null)
                 {
-                    ProjectId = request.ProjectId,
-                    Key = source.Key,
-                    LanguageCode = targetLanguageCode,
-                    Value = translated,
-                    UpdatedAtUtc = DateTime.UtcNow
-                });
+                    rejected++;
+                    continue;
+                }
 
-                inserted++;
+                writes.Add(new TranslationWrite(key, targetLanguageCode, translated, text));
             }
         }
         catch (TimeoutException ex)
@@ -995,10 +883,13 @@ public sealed class TranslationsController(
             return StatusCode(StatusCodes.Status502BadGateway, new { message = "Translation provider returned invalid JSON.", detail = ex.Message });
         }
 
-        await dbContext.SaveChangesAsync(cancellationToken);
-        InvalidateCache(request.ProjectId, targetLanguageCode);
+        var result = await translationWriter.SaveAsync(
+            request.ProjectId,
+            writes,
+            TranslationOrigin.Machine,
+            cancellationToken: cancellationToken);
 
-        return Ok(new { inserted });
+        return Ok(new { inserted = result.Inserted, updated = result.Updated, rejected });
     }
 
     [HttpPost("auto-translate/text")]
@@ -1317,7 +1208,7 @@ public sealed class TranslationsController(
         List<FailedChunk> failedChunks;
         try
         {
-            failedChunks = JsonSerializer.Deserialize<List<FailedChunk>>(job.FailedChunksJson) ?? [];
+            failedChunks = FailedChunk.DeserializeList(job.FailedChunksJson);
         }
         catch (JsonException)
         {
@@ -1404,22 +1295,12 @@ public sealed class TranslationsController(
     }
 
     /// <summary>
-    /// Read-only report of target-language cells that look like untranslated source text.
+    /// Lets auto-translate replace outdated texts whose author was never recorded. Queues nothing.
     /// </summary>
-    /// <remarks>
-    /// Until this release, a provider response that arrived as HTTP 200 but with malformed or
-    /// truncated JSON caused the source text to be written into the target column and the job to be
-    /// marked Completed. Because the cell was then non-empty, every "missing translation" check
-    /// treated it as done, so it could never self-correct.
-    ///
-    /// This endpoint only reports. It writes nothing and is safe to run against production.
-    /// Review the counts before deciding whether a repair pass is worth it.
-    /// </remarks>
-    [HttpGet("repair/english-fallback")]
+    [HttpPost("outdated/allow-retranslation")]
     [Authorize(Policy = "AdminPolicy")]
-    public async Task<ActionResult<object>> DetectEnglishFallback(
+    public async Task<ActionResult<object>> AllowRetranslation(
         [FromQuery] Guid projectId,
-        [FromQuery] int sampleSize = 20,
         CancellationToken cancellationToken = default)
     {
         if (projectId == Guid.Empty)
@@ -1427,150 +1308,74 @@ public sealed class TranslationsController(
             return BadRequest("projectId is required.");
         }
 
-        sampleSize = Math.Clamp(sampleSize, 0, 200);
+        var released = await translationWriter.ReleaseOutdatedUnknownAsync(projectId, cancellationToken);
+        return Ok(new { projectId, released });
+    }
 
-        var project = await dbContext.Projects
-            .AsNoTracking()
-            .Where(x => x.Id == projectId)
-            .Select(x => new { x.Id, x.DefaultLanguageCode })
-            .SingleOrDefaultAsync(cancellationToken);
-
-        if (project is null)
+    /// <summary>The most recent changes, newest first. An import or a job is one change.</summary>
+    [HttpGet("history")]
+    [Authorize(Policy = "AdminPolicy")]
+    public async Task<ActionResult<object>> GetHistory(
+        [FromQuery] Guid projectId,
+        [FromQuery] int limit = 30,
+        CancellationToken cancellationToken = default)
+    {
+        if (projectId == Guid.Empty)
         {
-            return NotFound("Project not found.");
+            return BadRequest("projectId is required.");
         }
 
-        var baseLanguage = project.DefaultLanguageCode.Trim().ToLowerInvariant();
-
-        var baseValues = await dbContext.Translations
+        var batches = await dbContext.TranslationHistory
             .AsNoTracking()
-            .Where(x => x.ProjectId == projectId && x.LanguageCode == baseLanguage)
-            .Select(x => new { x.Key, x.Value })
+            .Where(x => x.ProjectId == projectId)
+            .GroupBy(x => x.BatchId)
+            .Select(x => new { LastId = x.Max(y => y.Id), Cells = x.Count() })
+            .OrderByDescending(x => x.LastId)
+            .Take(Math.Clamp(limit, 1, 100))
             .ToListAsync(cancellationToken);
 
-        var baseMap = baseValues.ToDictionary(x => x.Key, x => x.Value ?? string.Empty, StringComparer.Ordinal);
-
-        var targetRows = await dbContext.Translations
+        var lastIds = batches.Select(x => x.LastId).ToArray();
+        var lastRows = await dbContext.TranslationHistory
             .AsNoTracking()
-            .Where(x => x.ProjectId == projectId && x.LanguageCode != baseLanguage)
-            .Select(x => new { x.Key, x.LanguageCode, x.Value, x.UpdatedAtUtc })
-            .ToListAsync(cancellationToken);
-
-        var candidates = new List<object>();
-        var byLanguage = new Dictionary<string, (int High, int Medium, int Ignored, int Total)>(StringComparer.Ordinal);
-
-        foreach (var row in targetRows)
-        {
-            var language = row.LanguageCode;
-            byLanguage.TryGetValue(language, out var counts);
-            counts.Total += 1;
-
-            var value = (row.Value ?? string.Empty).Trim();
-            if (string.IsNullOrWhiteSpace(value))
-            {
-                byLanguage[language] = counts;
-                continue;
-            }
-
-            string? confidence = null;
-            string? reason = null;
-
-            // High confidence: the target language is written in a non-Latin script, so an ASCII value
-            // containing letters is not a translation. Values with no letters ({count}, 123, -) are excluded.
-            if (TranslationSanity.ViolatesExpectedScript(value, language))
-            {
-                confidence = "high";
-                reason = $"ASCII-only value for '{language}', which expects a non-Latin script.";
-            }
-            else if (baseMap.TryGetValue(row.Key, out var baseValue)
-                && !string.IsNullOrWhiteSpace(baseValue)
-                && TranslationSanity.LooksLikeSourceEcho(baseValue, value, language))
-            {
-                // Medium: identical to the source and long/multi-word enough that a real translation
-                // would almost certainly differ. Short identical tokens (OK, Email, PDF) are excluded
-                // by LooksLikeSourceEcho and counted as ignored below.
-                confidence = "medium";
-                reason = "Identical to the source text (multi-word or 12+ characters).";
-            }
-            else if (baseMap.TryGetValue(row.Key, out var shortBase)
-                && string.Equals((shortBase ?? string.Empty).Trim(), value, StringComparison.OrdinalIgnoreCase))
-            {
-                counts.Ignored += 1;
-                byLanguage[language] = counts;
-                continue;
-            }
-
-            if (confidence is null)
-            {
-                byLanguage[language] = counts;
-                continue;
-            }
-
-            if (confidence == "high")
-            {
-                counts.High += 1;
-            }
-            else
-            {
-                counts.Medium += 1;
-            }
-
-            byLanguage[language] = counts;
-
-            if (candidates.Count < sampleSize)
-            {
-                candidates.Add(new
-                {
-                    key = row.Key,
-                    languageCode = language,
-                    value,
-                    sourceValue = baseMap.TryGetValue(row.Key, out var src) ? src : null,
-                    updatedAtUtc = row.UpdatedAtUtc,
-                    confidence,
-                    reason
-                });
-            }
-        }
-
-        var languages = byLanguage
-            .Where(x => x.Value.High > 0 || x.Value.Medium > 0 || x.Value.Ignored > 0)
-            .OrderByDescending(x => x.Value.High + x.Value.Medium)
-            .Select(x => new
-            {
-                languageCode = x.Key,
-                totalRows = x.Value.Total,
-                highConfidence = x.Value.High,
-                mediumConfidence = x.Value.Medium,
-                ignoredShortIdentical = x.Value.Ignored
-            })
-            .ToArray();
+            .Where(x => lastIds.Contains(x.Id))
+            .ToDictionaryAsync(x => x.Id, cancellationToken);
 
         return Ok(new
         {
             projectId,
-            baseLanguageCode = baseLanguage,
-            scannedRows = targetRows.Count,
-            totalHighConfidence = languages.Sum(x => x.highConfidence),
-            totalMediumConfidence = languages.Sum(x => x.mediumConfidence),
-            totalIgnoredShortIdentical = languages.Sum(x => x.ignoredShortIdentical),
-            languages,
-            sample = candidates,
-            notes = new[]
+            changes = batches.Select(batch =>
             {
-                "This endpoint is read-only. Nothing has been modified.",
-                "high = ASCII-only value in a non-Latin-script language. Effectively never a real translation.",
-                "medium = identical to the source and multi-word or 12+ chars. Review before acting: brand names and product names legitimately match.",
-                "ignoredShortIdentical = short identical values such as 'OK' or 'Email'. Assumed legitimate and not reported.",
-                "To repair: blanking a cell (not deleting the row) makes the scheduler re-translate it, because the missing-translation check keys off an empty value.",
-                "Clients are unaffected by blanking: GET /api/translations already falls back to the default language for empty cells."
-            }
+                var last = lastRows[batch.LastId];
+                return new
+                {
+                    batchId = last.BatchId,
+                    origin = last.Origin.ToString(),
+                    isUndo = last.IsUndo,
+                    createdAtUtc = last.CreatedAtUtc,
+                    cells = batch.Cells,
+                    key = last.Key,
+                    languageCode = last.LanguageCode,
+                    oldValue = last.OldValue,
+                    newValue = last.NewValue
+                };
+            })
         });
     }
 
-    private void InvalidateCache(Guid projectId, string languageCode)
+    [HttpPost("history/{batchId:guid}/undo")]
+    [Authorize(Policy = "AdminPolicy")]
+    public async Task<ActionResult<object>> UndoChange(
+        [FromRoute] Guid batchId,
+        [FromQuery] Guid projectId,
+        CancellationToken cancellationToken = default)
     {
-        var cacheKey = $"translations:{projectId}:{languageCode.ToLowerInvariant()}";
-        cache.Remove(cacheKey);
+        var result = await translationWriter.UndoAsync(projectId, batchId, cancellationToken);
+        if (result is null)
+        {
+            return NotFound("Change not found.");
+        }
+
+        return Ok(new { projectId, batchId = result.BatchId, restored = result.Restored, skipped = result.Skipped });
     }
 
     private ObjectResult BuildTranslationProviderErrorResponse(HttpRequestException ex)
@@ -1605,28 +1410,24 @@ public sealed class TranslationsController(
         }) { StatusCode = StatusCodes.Status502BadGateway };
     }
 
-    private static string NormalizeTranslationValue(string? value)
+    /// <summary>
+    /// Overlays translations on the default language. A blank value means "missing", so it does not
+    /// hide the default text; keys absent from the default language are kept as they are.
+    /// </summary>
+    private static Dictionary<string, string> MergeOverDefaults(
+        IReadOnlyDictionary<string, string> defaults,
+        IReadOnlyDictionary<string, string> translations)
     {
-        if (string.IsNullOrEmpty(value))
+        var merged = new Dictionary<string, string>(defaults, StringComparer.Ordinal);
+        foreach (var (key, value) in translations)
         {
-            return value ?? string.Empty;
+            if (!string.IsNullOrWhiteSpace(value) || !merged.ContainsKey(key))
+            {
+                merged[key] = value;
+            }
         }
 
-        if (!value.Contains("\\u", StringComparison.Ordinal)
-            && !value.Contains("\\x", StringComparison.Ordinal)
-            && !value.Contains("\\\"", StringComparison.Ordinal))
-        {
-            return value;
-        }
-
-        try
-        {
-            return Regex.Unescape(value);
-        }
-        catch
-        {
-            return value;
-        }
+        return merged;
     }
 
     private static string ConvertJsonElementToString(JsonElement element)

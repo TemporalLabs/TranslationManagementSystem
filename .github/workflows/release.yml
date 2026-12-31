@@ -1,0 +1,94 @@
+# Tests the code, builds the server package and publishes it as a GitHub release.
+# Start it under Actions > Release > Run workflow, or by pushing a tag such as v1.2.0.
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: New version, for example v1.2.0
+        required: true
+        type: string
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+concurrency: release
+
+defaults:
+  run:
+    shell: pwsh
+
+env:
+  VERSION: ${{ inputs.version || github.ref_name }}
+
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check the version
+        env:
+          MANUAL: ${{ github.event_name == 'workflow_dispatch' }}
+        run: |
+          if ($env:VERSION -notmatch '^v\d+\.\d+\.\d+$') { throw "Use a version such as v1.2.0, not '$env:VERSION'." }
+          if ($env:MANUAL -eq 'true' -and (git ls-remote --tags origin "refs/tags/$env:VERSION")) { throw "$env:VERSION already exists. Choose the next version." }
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 8.0.x
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: frontend/tms-admin/package-lock.json
+
+      - name: Install frontend packages
+        working-directory: frontend/tms-admin
+        run: npm ci
+
+      - name: Lint the frontend
+        working-directory: frontend/tms-admin
+        run: npm run lint
+
+      - name: Test the translate script
+        run: node --test .claude/skills/translate-missing/translate.test.mjs
+
+      - name: Test the backend
+        run: dotnet test backend/Tms.Api.Tests
+
+      - name: Build
+        run: dotnet publish backend/Tms.Api -c Release -o "$env:RUNNER_TEMP/site" "-p:Version=$($env:VERSION.TrimStart('v'))"
+
+      # The server keeps its own settings, so they must not be in a zip that is unpacked over the site.
+      - name: Package
+        run: |
+          $site = "$env:RUNNER_TEMP/site"
+          Remove-Item "$site/appsettings*.json", "$site/web.config"
+          Remove-Item "$site/flatJson" -Recurse
+          foreach ($file in 'Tms.Api.dll', 'wwwroot/index.html', 'scripts/configure-iis.ps1') {
+            if (-not (Test-Path "$site/$file")) { throw "$file is missing from the build." }
+          }
+          $settings = Get-ChildItem $site -Recurse -Include 'appsettings*.json', 'web.config'
+          if ($settings) { throw "Settings are still in the package: $settings" }
+          Compress-Archive "$site/*" "$env:RUNNER_TEMP/TMS-$env:VERSION.zip"
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          @'
+          ## Install
+          1. Back up the database and copy the site folder.
+          2. Stop the app pool.
+          3. Unzip over the site folder. Do not empty it first: it holds `appsettings.json` and `web.config`, which are not in the zip.
+          4. Start the app pool and open `/api/health`.
+
+          New tables and columns are added on the first start.
+          '@ | Set-Content "$env:RUNNER_TEMP/notes.md"
+          gh release create $env:VERSION "$env:RUNNER_TEMP/TMS-$env:VERSION.zip" --title "TMS $env:VERSION" --notes-file "$env:RUNNER_TEMP/notes.md" --generate-notes --target $env:GITHUB_SHA

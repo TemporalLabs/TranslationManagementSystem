@@ -24,6 +24,11 @@
     <ProjectReference Include="..\Tms.Infrastructure\Tms.Infrastructure.csproj" />
   </ItemGroup>
 
+  <!-- Run on the server after an install, and not published by default. -->
+  <ItemGroup>
+    <None Update="scripts\configure-iis.ps1;scripts\install-keepalive-task.ps1" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+
   <Target Name="BuildFrontend" BeforeTargets="ComputeFilesToPublish">
     <Exec Command="npm install" WorkingDirectory="$(FrontendProjectDir)" />
     <Exec Command="npm run build" WorkingDirectory="$(FrontendProjectDir)" />

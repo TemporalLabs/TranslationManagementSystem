@@ -71,7 +71,7 @@ The server never calls Claude: a personal Claude plan may not be used by an app.
 
 ### Languages and caching
 
-- A project's languages are the union of `ProjectLanguages` rows and the distinct language codes in `Translations`. The global `Languages` table does not define them. Language codes are stored trimmed and lowercase.
+- A project's languages are the union of `ProjectLanguages` rows and the distinct language codes in `Translations`. The global `Languages` table does not define them. Language codes are stored trimmed and lowercase. `ProjectLanguageSync` copies the list to other projects or a new one; it only adds.
 - `GET /api/translations` caches for 10 minutes. All languages of a project share one `TranslationCache` entry, because each contains default-language fallbacks.
 - That endpoint and the `complete` export fall back to the default language when a cell is absent or blank.
 

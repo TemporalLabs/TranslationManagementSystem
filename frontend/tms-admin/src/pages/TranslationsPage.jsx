@@ -5,6 +5,8 @@ import TranslationTable from '../components/TranslationTable'
 import AddKeyModal from '../components/AddKeyModal'
 import ImportLanguageModal from '../components/ImportLanguageModal'
 import CreateLanguageModal from '../components/CreateLanguageModal'
+import CreateProjectModal from '../components/CreateProjectModal'
+import SyncLanguagesModal from '../components/SyncLanguagesModal'
 import AutoFillMissingModal from '../components/AutoFillMissingModal'
 import ExportJsonModal from '../components/ExportJsonModal'
 import HistoryModal from '../components/HistoryModal'
@@ -35,6 +37,8 @@ function TranslationsPage() {
   const [showAddModal, setShowAddModal] = useState(false)
   const [showImportModal, setShowImportModal] = useState(false)
   const [showCreateLanguageModal, setShowCreateLanguageModal] = useState(false)
+  const [showCreateProjectModal, setShowCreateProjectModal] = useState(false)
+  const [showSyncLanguagesModal, setShowSyncLanguagesModal] = useState(false)
   const [showExportModal, setShowExportModal] = useState(false)
   const [showAutoFillModal, setShowAutoFillModal] = useState(false)
   const [showHistoryModal, setShowHistoryModal] = useState(false)
@@ -75,6 +79,8 @@ function TranslationsPage() {
 
   const defaultLanguage = (selectedProject?.defaultLanguageCode || 'en').trim().toLowerCase()
   const targetLanguageOptions = availableLanguages.filter((language) => language !== defaultLanguage)
+  // A language gets its column as soon as it is added, not only once it has a translation.
+  const tableLanguages = Array.from(new Set([...languages, ...availableLanguages])).sort((a, b) => a.localeCompare(b))
 
   const tokenUsagePercent = usageStats
     ? Math.max(0, Math.min(100, usageStats.tpmUsagePercent ?? 0))
@@ -496,6 +502,15 @@ function TranslationsPage() {
     await loadTranslations(selectedProjectId, currentPage)
     await loadCoverageStats(selectedProjectId, selectedProject?.defaultLanguageCode)
     await loadUsageStats()
+  }
+
+  async function createProject(request) {
+    const { data } = await api.post('/projects', request)
+    await loadProjects()
+    setAvailableLanguages([])
+    setCurrentPage(1)
+    setSelectedProjectId(data.projectId)
+    return data
   }
 
   async function createLanguage({ languageCode }) {
@@ -966,11 +981,11 @@ function TranslationsPage() {
     .filter((language) => language && language !== baseLanguageCode)
 
   const visibleRows = showOnlyMissingRows
-    ? rows.filter((row) => languages.some((language) => !String(row.values[language] ?? '').trim()))
+    ? rows.filter((row) => tableLanguages.some((language) => !String(row.values[language] ?? '').trim()))
     : rows
   const totalPages = Math.max(1, Math.ceil(totalKeys / pageSize))
   const missingRowCount = rows.filter((row) =>
-    languages.some((language) => !String(row.values[language] ?? '').trim()),
+    tableLanguages.some((language) => !String(row.values[language] ?? '').trim()),
   ).length
 
   return (
@@ -999,6 +1014,7 @@ function TranslationsPage() {
             value={selectedProjectId}
             onChange={(event) => {
               setSelectedProjectId(event.target.value)
+              setAvailableLanguages([])
               setCurrentPage(1)
             }}
           >
@@ -1020,6 +1036,10 @@ function TranslationsPage() {
         </label>
 
         <div className="toolbar-actions">
+          <button className="secondary" onClick={() => setShowCreateProjectModal(true)}>
+            New project
+          </button>
+
           <button
             className={showOnlyMissingRows ? 'secondary active-toggle' : 'secondary'}
             onClick={() => setShowOnlyMissingRows((current) => !current)}
@@ -1043,6 +1063,14 @@ function TranslationsPage() {
             disabled={!selectedProjectId}
           >
             Add language
+          </button>
+
+          <button
+            className="secondary"
+            onClick={() => setShowSyncLanguagesModal(true)}
+            disabled={!selectedProject || projects.length < 2}
+          >
+            Sync languages
           </button>
 
           <button
@@ -1391,7 +1419,7 @@ function TranslationsPage() {
       {!loading && (
         <TranslationTable
           rows={visibleRows}
-          languages={languages}
+          languages={tableLanguages}
           onSaveCell={upsertTranslation}
           onDeleteKey={deleteKey}
           onEditNote={editNote}
@@ -1519,6 +1547,26 @@ function TranslationsPage() {
               Array.from(new Set(items.map((item) => item.languageCode))),
             )
           }
+        />
+      )}
+
+      {showCreateProjectModal && (
+        <CreateProjectModal
+          projects={projects}
+          selectedProjectId={selectedProjectId}
+          onClose={() => setShowCreateProjectModal(false)}
+          onCreate={createProject}
+        />
+      )}
+
+      {showSyncLanguagesModal && (
+        <SyncLanguagesModal
+          project={selectedProject}
+          onClose={() => setShowSyncLanguagesModal(false)}
+          onSynced={(count) => {
+            setToast(`Added the languages of ${selectedProject.name} to ${count} project(s).`)
+            clearToastSoon()
+          }}
         />
       )}
 

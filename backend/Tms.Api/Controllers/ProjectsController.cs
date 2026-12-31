@@ -3,6 +3,7 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using Tms.Api.Models.Projects;
+using Tms.Api.Services;
 using Tms.Domain.Entities;
 using Tms.Infrastructure.Persistence;
 
@@ -65,6 +66,21 @@ public sealed class ProjectsController(TmsDbContext dbContext) : ControllerBase
             ? "en"
             : request.DefaultLanguageCode.Trim().ToLowerInvariant();
 
+        if (normalizedName.Length > 200 || normalizedDefaultLanguage.Length > 10)
+        {
+            return BadRequest("Name may have up to 200 characters and the base language code up to 10.");
+        }
+
+        Project? languageSource = null;
+        if (request.CopyLanguagesFromProjectId is { } languageSourceId)
+        {
+            languageSource = await dbContext.Projects.AsNoTracking().SingleOrDefaultAsync(x => x.Id == languageSourceId, cancellationToken);
+            if (languageSource is null)
+            {
+                return BadRequest("The project to copy languages from was not found.");
+            }
+        }
+
         var nameExists = await dbContext.Projects
             .AsNoTracking()
             .AnyAsync(x => x.Name == normalizedName, cancellationToken);
@@ -88,6 +104,12 @@ public sealed class ProjectsController(TmsDbContext dbContext) : ControllerBase
         };
 
         dbContext.Projects.Add(project);
+        if (languageSource is not null)
+        {
+            var languages = await ProjectLanguageSync.LanguagesOfAsync(dbContext, languageSource, cancellationToken);
+            ProjectLanguageSync.Register(dbContext, project.Id, languages.Where(x => x != normalizedDefaultLanguage));
+        }
+
         await dbContext.SaveChangesAsync(cancellationToken);
 
         await EnsureAutomationSettingsAsync(project.Id, cancellationToken);
@@ -99,6 +121,22 @@ public sealed class ProjectsController(TmsDbContext dbContext) : ControllerBase
             DefaultLanguageCode = project.DefaultLanguageCode,
             ApiKey = apiKey
         });
+    }
+
+    /// <summary>
+    /// Adds this project's languages to every other project. Nothing is removed. Without apply=true
+    /// it only reports what would be added.
+    /// </summary>
+    [HttpPost("{projectId:guid}/languages/sync")]
+    public async Task<ActionResult<object>> SyncLanguages(
+        [FromRoute] Guid projectId,
+        [FromQuery] bool apply = false,
+        CancellationToken cancellationToken = default)
+    {
+        var source = await dbContext.Projects.AsNoTracking().SingleOrDefaultAsync(x => x.Id == projectId, cancellationToken);
+        return source is null
+            ? NotFound("Project not found.")
+            : Ok(await ProjectLanguageSync.RunAsync(dbContext, source, apply, cancellationToken));
     }
 
     [HttpGet("{projectId:guid}/automation")]
